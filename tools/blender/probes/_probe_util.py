@@ -10,7 +10,6 @@ exit 2.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 import traceback
@@ -18,8 +17,10 @@ from pathlib import Path
 
 import bpy  # type: ignore
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import fit_help
+
 DONE_PREFIX = "[AVATAR_PIPELINE] DONE "
-ERROR_PREFIX = "[AVATAR_PIPELINE] ERROR: "
 
 # Add-on name keywords worth reporting for avatar work.
 RELEVANT_ADDON_KEYS = ("mcp", "elastic", "robust", "weight", "cats", "avatar",
@@ -35,7 +36,8 @@ def script_args() -> list[str]:
 
 
 def parser(prog: str, description: str) -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog=prog, description=description)
+    ap = fit_help.HelpArgumentParser(prog=prog, description=description)
+    ap.tool = "probe"
     ap.add_argument("--out", default=None, help="Write the JSON report to this path")
     return ap
 
@@ -92,7 +94,8 @@ def emit(report: dict, out: str | None) -> None:
     if out:
         path = Path(out)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, default=str) + "\n")
         print(DONE_PREFIX + json.dumps({"out": str(path).replace("\\", "/"), "ok": ok}), flush=True)
     else:
         print(DONE_PREFIX + json.dumps(report, default=str), flush=True)
@@ -106,8 +109,10 @@ def run(main) -> None:
     except SystemExit:
         raise
     except Exception as exc:
-        msg = " | ".join(p.strip() for p in str(exc).splitlines() if p.strip()) or type(exc).__name__
-        print(ERROR_PREFIX + msg, flush=True)
+        fit_help.emit_error("probe", exc, source=Path(bpy.data.filepath).stem,
+                            blender=bpy.app.version_string)
         traceback.print_exc()
         sys.exit(2)
+    fit_help.record("probe", source=Path(bpy.data.filepath).stem, report=report,
+                    blender=bpy.app.version_string)
     emit(report, out)

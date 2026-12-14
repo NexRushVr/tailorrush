@@ -94,8 +94,11 @@ docs/                  playbooks and guides
 }
 ```
 
-Empty strings mean "use the default": `blender_output_dir` defaults to the folder of
-`blender_base_blend`; `blender_exe`/`unity_exe` are auto-detected.
+`blender_output_dir` defaults to the folder of `blender_base_blend`.
+The editor executable fields default to auto-detection. Blender-only profiles
+may omit `unity_base_project`, `unity_main_scene` and `unity_projects_root`
+or leave them blank. Unity wiring requires the project and scene. Clone mode
+also requires the projects root, which `AVATAR_PIPELINE_PROJECTS_ROOT` can set.
 
 Mesh and armature names always come from the profile. No script may assume the
 body is called `Body`; `Body`/`Armature`/`Face` are only the documented defaults.

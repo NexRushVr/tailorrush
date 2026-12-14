@@ -19,6 +19,9 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import json
+from fit_provenance import _digest, export_origin, reuse_problem
+import os
 import shlex
 import subprocess
 import sys
@@ -107,22 +110,26 @@ def run(
 
     If ``Library/AvatarPipeline/outfit_args.json`` is missing AND
     ``auto_write_args`` is True, the args file is reconstructed from the
-    outfit library (locates the exported FBX, picks up companion
-    unitypackages, etc.). This lets you re-run Unity on an existing project
-    whose ``Library/`` was wiped without calling ``prepare`` first.
+    verified automatic export and matching prep source. For combined
+    or staged outfits prepare the copy again instead of guessing inputs
+    when ``Library/`` was wiped without calling ``prepare`` first.
     """
     profile = profile or profiles.get_active_profile()
-    project = Path(unity_project)
-    if not project.exists():
-        raise FileNotFoundError(f"Unity project missing: {project}")
+    project = unity_runner.target_project(outfit_name, mode=unity_runner.MODE_IN_PLACE,
+                                          project=unity_project, profile=profile)
+    automatic = paths.blender_out_fbx(outfit_name, profile)
 
-    # Keep the installed editor scripts in lockstep with the repo. The mirror
-    # is idempotent and only rewrites files that changed, so an up-to-date
-    # project does not recompile.
-    info = unity_runner.ensure_editor_scripts_current(project)
-    for act in info["actions"]:
-        if on_line:
-            on_line(f"[run_unity] {act} in {info['install_dir']}")
+    def require_verified(candidate, source_hash):
+        from .pipeline import _existing_prepped_fbx
+        try:
+            source = _existing_prepped_fbx(outfit_name)
+        except (OSError, ValueError) as exc:
+            raise ValueError("Cannot recover a verified automatic export. Prepare the outfit again.") from exc
+        if not source_hash or source_hash != _digest(source):
+            raise ValueError("No matching verified automatic source. Fit and prepare the outfit again.")
+        problem = reuse_problem(candidate, source=source, profile=profile)
+        if problem:
+            raise ValueError(problem)
 
     args_file = paths.args_file(project)
     if not args_file.exists():
@@ -132,24 +139,18 @@ def run(
                 "set auto_write_args=True."
             )
         if outfit_fbx is None:
-            # Locate the exported FBX (outfit library first, then the
-            # profile's Blender output folder).
-            avatar = profile.avatar_name(outfit_name)
-            export_candidates = [
-                paths.outfit_exported_dir(outfit_name) / f"{avatar}.fbx",
-                paths.blender_out_fbx(outfit_name, profile),
-            ]
-            outfit_fbx = next((p for p in export_candidates if p.exists()), None)
-            if not outfit_fbx:
-                raise FileNotFoundError(
-                    f"Args file missing AND no exported FBX found for {outfit_name!r}. "
-                    f"Looked in: {[p.as_posix() for p in export_candidates]}"
-                )
+            outfit_fbx = automatic
+        origin, source_hash = export_origin(Path(outfit_fbx), automatic)
+        if origin == "automatic":
+            require_verified(Path(outfit_fbx), source_hash)
+        if not Path(outfit_fbx).is_file():
+            raise FileNotFoundError(f"Missing outfit FBX: {outfit_fbx}")
         if on_line:
             on_line(f"[run_unity] writing missing args file from FBX {outfit_fbx}")
         # A project at the outfit's clone path is a clone (new outfit is the
         # only default-on toggle); anything else is an in-place project.
-        is_clone = unity_runner._same_path(project, paths.unity_project_for(outfit_name, profile))
+        clone_configured = profile.unity_projects_root is not None or bool(os.environ.get(paths.PROJECTS_ROOT_ENV))
+        is_clone = clone_configured and unity_runner._same_path(project, paths.unity_project_for(outfit_name, profile))
         args_file = unity_runner.write_args_file(
             project,
             outfit_name=outfit_name,
@@ -158,8 +159,32 @@ def run(
             avatar_root_name=avatar_root_name,
             disable_other_outfit_toggles=is_clone,
         )
+    else:
+        data = json.loads(args_file.read_text(encoding="utf-8-sig"))
+        if (data.get("outfit_name") != outfit_name or data.get("profile") != profile.name
+                or not data.get("outfit_fbx")):
+            raise ValueError("Prepared args do not match this outfit and profile. Run unity_runner again.")
+        if avatar_root_name and avatar_root_name != data.get("avatar_root_name"):
+            raise ValueError("--avatar-root conflicts with the prepared root. Correct avatar_root_name "
+                             "in outfit_args.json or prepare the project again.")
+        unity_runner.validate_wiring(project, data)
+        candidate = Path(data["outfit_fbx"])
+        if not candidate.is_file() or data.get("outfit_sha256") != _digest(candidate):
+            raise ValueError("Prepared FBX missing or changed. Verify and prepare it again.")
+        if data.get("export_origin") == "automatic":
+            require_verified(candidate, data.get("automatic_source_sha256"))
+        elif data.get("export_origin") != "staged":
+            raise ValueError("Prepared args lack export provenance. Run unity_runner again.")
 
     unity_exe = resolve_unity_exe_checked(profile, project)
+    # Keep the installed editor scripts in lockstep with the repo. The mirror
+    # is idempotent and only rewrites files that changed, so an up-to-date
+    # project does not recompile.
+    info = unity_runner.ensure_editor_scripts_current(project)
+    for act in info["actions"]:
+        if on_line:
+            on_line(f"[run_unity] {act} in {info['install_dir']}")
+
 
     log_file = project / "Logs" / LOG_NAME
     log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -268,15 +293,19 @@ def _main() -> int:
                              f"{CLEAN_METHOD} first removes earlier copies of the outfit)")
     parser.add_argument("--avatar-root", default="",
                         help="avatar root to wire when the args file has to be rebuilt; required "
-                             "when the scene has several roots")
+                             "when the scene has several roots. Must match an existing prepared root.")
     parser.add_argument("--graphics", action="store_true",
                         help="run with a graphics device (no -nographics) so the upload thumbnail "
                              "is captured; slower, needs a working GPU")
     args = parser.parse_args()
 
-    result = run(args.outfit_name, Path(args.unity_project),
-                 method=args.method, on_line=safe_print, avatar_root_name=args.avatar_root,
-                 graphics=args.graphics)
+    try:
+        result = run(args.outfit_name, Path(args.unity_project),
+                     method=args.method, on_line=safe_print, avatar_root_name=args.avatar_root,
+                     graphics=args.graphics)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}")
+        return 1
     print()
     print("=" * 60)
     print(f"ok            = {result.ok}")

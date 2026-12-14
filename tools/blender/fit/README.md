@@ -7,9 +7,13 @@ pieces, clear skin and layer poke-through, make garment weights follow the body 
 it moves, audit at rest and in extreme poses, copy body shape keys onto the garments,
 and export a verified FBX for Unity.
 
+Start from the [isolated review folder](../../../docs/when-it-fails.md) in a
+fresh PowerShell window. This keeps headless configuration and extension files
+away from your regular Blender setup.
+
 Every tool is a small script with `--help`. They share `_common.py` (argument
-parsing, object lookup with helpful errors, the console sentinel) and never touch
-anything outside the `.blend` you open and the files you name. The rules behind them
+parsing, object lookup with helpful errors and the console sentinel). Outputs go to the
+files you name. Local diagnosis summaries go under the TailorRush home. The rules behind them
 are in `docs/playbooks/blender-fitting.md` and `docs/playbooks/weights-and-bones.md`.
 
 ## Graft flow or auto-fit pipeline?
@@ -33,8 +37,8 @@ the re-rest; bones that disagree in proportion mean the auto-fit pipeline.
 `$env:AVATAR_PIPELINE_BLENDER_EXE`):
 
 ```powershell
-& $blender --background ExampleBase.blend --factory-startup `
-    --python tools\blender\fit\<tool>.py -- <tool arguments>
+& $blender --background --factory-startup ExampleBase.blend `
+    --python tools\blender\fit\audit_rest_clipping.py -- --help
 ```
 
 Everything after Blender's `--` belongs to the tool. Use Blender 4.5 LTS or 5.0
@@ -90,6 +94,9 @@ vertex count and order, which the graft does.
 
 Placeholders: base `ExampleBase.blend`, vendor file `VendorA_ExampleOutfit.fbx`,
 outfit meshes named `ExampleOutfit ...`.
+
+See the [two-package walkthrough](../../../docs/when-it-fails.md#two-separately-bought-pieces)
+for sequential grafts and a verified combined export.
 
 ### 1. Graft the outfit: `graft_outfit.py`
 
@@ -174,13 +181,20 @@ anything is reported as `unmeasurable`, never as clean.
 | Option | Default | Meaning |
 |---|---|---|
 | `--vendor-fbx` | (required) | the vendor's outfit FBX |
-| `--vendor-base` | (required, repeatable) | vendor base body candidates |
+| `--vendor-base` | repeatable, choose this or `--no-vendor-body` | vendor base body candidates |
+| `--no-vendor-body` | off | target-body gap and shape fidelity for a garment-only purchase |
 | `--vendor-body` | `--body-mesh`, else the largest mesh | body object inside `--vendor-base` |
 | `--heels-key`, `--footwear` | none | pieces measured against your body with the heels key on |
 | `--pass-mm` | 8 | within this of the vendor's fit passes; flags `OFF` beyond it |
 | `--seated-mm` | 10 | base choice threshold |
 | `--buckets`, `--bucket-min` | 5, 20 | dominant-bone buckets per piece (needs the vendor's vertex order) |
 | `--strip-token` | none | text removed before the fallback name match |
+
+For a garment-only purchase, replace the `--vendor-base` flags with
+`--no-vendor-body`. The report gives median and p10 gap to your body and
+shape displacement after removing the global translation when vertex count
+and order match the original. It explicitly marks vendor-body gap, deviation
+from the vendor's fit and vendor-body bone buckets as unavailable.
 
 Flags per piece: `OFF` (more than `--pass-mm` from the vendor's fit), `BURIED` (your p10
 below -3 mm while the vendor's is not), `TIGHTER` (more than 5 mm tighter; on a loose piece
@@ -302,6 +316,48 @@ body by the vendor). Deep "buried" readings on flared gowns, torn or inner layer
 hoods and centre-line creases are often by design; confirm on the render before
 fixing anything. For "is this what the vendor intended", use step 2.
 
+### Tight fit on a placed garment
+
+Use `tighten_fit.py` after the graft and baseline. Read the
+[two-package example](../../../docs/when-it-fails.md#two-separately-bought-pieces)
+for the complete rest, layer and pose checks and the acceptance command.
+
+```powershell
+& $blender --background --factory-startup ExampleOutfit_02.blend `
+    --python tools/blender/fit/tighten_fit.py -- `
+    --body-mesh Body --armature Armature --face-mesh Face `
+    --piece Top:1.6 --piece Trousers:11 --keep-below Trousers:0.12 `
+    --transfer-weights --out ExampleOutfit_03.blend --report tight.json
+```
+
+Use one fresh checkpoint and JSON per run. This tool uses Blender's built-in
+geometry queries. No fitting add-on is required. Check the intended rest keys,
+outward normals and metre units first. Use a copy without topology changes,
+other active modifiers or shared mesh data. The target is the nearest body
+surface, so loose skirts, floating panels, headwear and misaligned pieces need
+other placement work first.
+
+- Repeat `--piece Name:gap_mm` from inner to outer. The largest connected
+  island follows a smoothed displacement toward the skin. Use repeatable
+  `--cloth Name:vertexIndex` to select fabric islands explicitly for that piece.
+  Unselected islands translate rigidly with nearby cloth. The tool applies
+  the same deltas to every shape key. Check seam continuity and trim positions.
+- `--keep-below Name:height` fades in tightening over 8 cm above that world
+  Z height in metres. Local clearance can still move cuffs. `--reach` limits
+  attraction in metres (default 0.12).
+- Optional `--fit-bands Name` treats broad horizontal loops as flexible. It
+  tests islands wider in both horizontal dimensions than 4 cm and three times
+  their height. Where each radial ray hits cloth it targets 6 mm standoff.
+  Inspect `band_roots` and the side view. Omit this for rigid rings.
+- Optional `--transfer-weights` interpolates body weights on cloth. It keeps
+  recorded graft chain shares, mask groups and rigid hardware weights.
+  This can change motion. Check ordinary steps as well as deep bends.
+- A local pass resolves crossing triangles with up to 28 rounds. For another
+  clearance pass use `--clearance-only` on the new checkpoint with the same
+  fabric selection. Piece values then specify contact margins in millimetres.
+  Inspect the final counts and rerun the audits. A large move or stretched
+  panel calls for local editing on a copy.
+
 ### 6. Clear poke-through: `pushout_clearance.py`
 
 Pushes garment vertices out of the body (and face) to a per-piece clearance: one
@@ -368,6 +424,14 @@ pair needs.
 | `layer_pushout.py` | pushes an outer garment out until it clears the inner ones (smoothed field, up to 4 rounds, near-perpendicular rims skipped, shape keys carried) | `--inner "A|B"`, `--piece "Mesh:clearance[:heels]"`, `--heels-key` |
 | `unpush_covered.py` | reverts body clearance on inner vertices an outer garment covers (a ray along the body normal hits it within `--reach`, 40 mm), mask smoothed | `--before <pre-clearance .blend>`, `--pair "Inner=Outer[,Outer2]"`, `--outer-always-worn` (required), `--heels-key` |
 
+For separate garment packages, repeat `--vendor-fbx` with the original FBX
+for each piece. Both files must share the same coordinate space for the vendor
+overlap to be meaningful. A missing or ambiguous match leaves the vendor
+baseline unavailable for that pair and prints a warning.
+
+`layer_pushout.py` runs the signed pair audit before and after each outer
+garment's push in the same rest and heel state. Review `paired_audit` for
+regressions in overlap share or worst depth before using the trial output.
 Leave rigid props out of `layer_pushout.py` (pushing shoes off a stocking diverged).
 `unpush_covered.py` refuses to run without `--outer-always-worn`: when each layer has its
 own toggle, the reverted inner vertices show skin as soon as the outer layer is off; keep
@@ -455,17 +519,20 @@ depth, worst edge stretch and edges stretched over 2x, before and after.
 
 The audit poses the armature (default poses: `squat`, `elbowflex`, `elbowflex2` and each
 leg lifted sideways on its own to 30/60/90 degrees, `side_leg_L_30` ... `side_leg_R_90`)
-and reports per pose and garment: vertices buried under the posed body and the deepest one,
-`motion` (buried in this pose but not at rest), `max_stretch` (worst edge length ratio
-posed / rest) and `edges_over_2x`, plus `achieved` per posed bone (the angle actually
-reached and where its tail went; a "90-degree outward" lift that reached 88 degrees or went
-inward invalidates the test). `--swing "Bone|Bone"` adds +-15/+-28 degree swings of those
+and reports vertex burial, depth, motion-induced burial, worst edge stretch,
+and crossing garment/body triangle pairs. Zero buried vertices can coexist
+with crossing triangles. The crossing metric excludes coplanar and endpoint-only
+contact and uses geometry before material opacity. `achieved` reports the
+bone's rest-to-pose rotation relative to its parent, including twist, and its
+world-space tail displacement. `--swing "Bone|Bone"` adds +-15/+-28 degree swings of those
 bones about their local X and Z axes (jiggle bones: regions that do not follow the skin show
 up as `motion`); `--no-file-poses` runs only the swings. It renders back and three-quarter
 views per pose with `--render-dir`. Fix humanoid-bone clipping with `harmonize_weights.py
 --mode full` on limb-following pieces, then `pose_bake_clearance.py`: it pushes buried
 vertices out in the pose and carries the correction back to rest through each vertex's
-inverse skinning matrix, so the fix holds at rest and in the pose.
+inverse skinning matrix. The bake then re-measures the final geometry in rest
+and every requested pose. Review the reported crossings, burial and stretch
+before keeping the result.
 
 **Poses file.** `poses_default.json` keys poses by humanoid role. A value is either
 `[x, y, z]` pose-bone Euler degrees in each bone's LOCAL space, or
@@ -514,11 +581,18 @@ that.
     --garment-prefix ExampleOutfit --out exports\ExampleBaseExampleOutfit.fbx
 ```
 
+Choose a fresh output. The tool checks a sibling candidate and promotes only
+a verified FBX. A failed candidate is not a Unity input. Armature influence
+masks are unsupported. Bake them on a copy before verification.
+
 Exports the armature plus the chosen meshes with fixed settings (FBX_SCALE_UNITS,
 no baked space transform, -Z forward / Y up, Y primary / X secondary bone axis, no
-leaf bones, all bones kept), then re-imports the file into an empty scene and fails
-if the mesh or bone count changed. The Blender exporter can silently drop meshes, so
-never skip the check.
+leaf bones, all bones kept), then re-imports the file into an empty scene.
+Verification checks the exact mesh names, vertex and key counts, material slot
+names in order, bone names and parents, and normalized per-vertex bone weights
+within an absolute tolerance of 0.0001. Outfit exports must exclude the body and
+face. Use `--verify-existing FILE` in place of `--out FILE` to compare an
+existing FBX to the source blend without rewriting it.
 
 - **Outfit FBX** (added to the avatar with VRCFury or Modular Avatar): armature +
   outfit meshes only. Never include the body, or the outfit can render on a ghost body
@@ -526,9 +600,11 @@ never skip the check.
 - **Whole-avatar FBX** (replacing the avatar model): add `--include-body` and
   `--extra "Hair|Ears"`.
 
-Warnings in the report: vertex groups with weight but no bone (those vertices fall
-back to an ancestor bone in Unity and smear), meshes not bound by exactly one
-Armature modifier, and shape keys left non-zero. After swapping a re-exported FBX
+A garment must have a matching Armature modifier and effective bone weights on
+every vertex. Use `--ignore-weight-group "Mesh=Mask"` for a known non-deformation group.
+Use `--rigid "Mesh=Bone"` for an intentionally unskinned object parented directly to the
+named bone. Both options are repeatable and recorded in the report. A shape key left
+non-zero produces a warning. After swapping a re-exported FBX
 into a Unity project, run the bone repair tool and check every skinned mesh for null
 bone references before uploading; broken references only show in motion.
 
@@ -601,6 +677,8 @@ outfit from the fixed base.
 | `harmonize_weights.py` | body-sampled weights on near garment vertices (flesh / full) | `--out` .blend |
 | `rebind_region_weights.py` | a garment region's weights onto the body's own bones there, with a swing self-audit | `--out` .blend |
 | `audit_fit.py` | rest-pose fit statistics per garment, flat and heeled | report only |
+| `tighten_fit.py` | placed fabric, optional weight transfer, rigid trim and local clearance | new blend and report |
+| `audit_rest_clipping.py` | same signed rest clipping screen as automatic fit, including depth and triangle crossings | report only |
 | `pose_clip_audit.py` | buried vertices, motion-induced burial, edge stretch and achieved angles in extreme poses and jiggle swings, optional renders | report (+ PNGs) |
 | `pose_bake_clearance.py` | pose-space pushout carried back to rest | `--out` .blend |
 | `propagate_shape_keys.py` | copy body shape keys onto garments | `--out` .blend |

@@ -118,9 +118,9 @@ def _main():
             from . import profiles
             try:
                 profile = profiles.get_active_profile()
+                base = profile.require_unity(scene=False).name.lower()
             except (FileNotFoundError, profiles.ProfileError) as e:
                 ap.error(f"pass --prefix, or set up a profile first ({e})")
-            base = profile.unity_base_project.name.lower()
             name_filter = (lambda n: n.lower() != base
                            and profile.outfit_from_project_name(n) is not None)
         for r in register_all(args.all_under, prefix=args.prefix, name_filter=name_filter):

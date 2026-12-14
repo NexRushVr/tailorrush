@@ -78,6 +78,27 @@ class TestNothingInstalled(_DoctorFixture):
         for cid in ("mcp_unity", "mcp_blender"):
             self.assertEqual(checks[cid]["status"], "INFO", cid)
 
+    def test_blender_only_skips_all_unity_probes(self):
+        profile = make_profile(self, unity_base_project="", unity_main_scene="", unity_projects_root="")
+        unity = self.patch("orchestrator.doctor._check_unity")
+        vpm = self.patch("orchestrator.doctor._check_vpm")
+        _, report = self.report("--profile", profile.name)
+        checks = self.by_id(report)
+        self.assertEqual(checks["profile"]["status"], "PASS")
+        self.assertEqual(sorted(checks), sorted(doctor.CHECK_IDS))
+        for cid in ("unity", "vpm_vrchat_avatars", "vpm_vrcfury", "mcp_unity", "vrc_get"):
+            self.assertEqual(checks[cid]["status"], "INFO")
+            self.assertIn("Unity project is unset", checks[cid]["message"])
+        unity.assert_not_called()
+        vpm.assert_not_called()
+
+    def test_home_write_denied_names_permissions_and_override(self):
+        self.patch("pathlib.Path.write_text", side_effect=PermissionError("access denied"))
+        check = doctor._check_home()
+        self.assertEqual(check.status, doctor.FAIL)
+        for text in ("folder permissions", "sandbox", "AVATAR_PIPELINE_HOME"):
+            self.assertIn(text, check.hint)
+
     def test_text_output(self):
         rc, out = run_cli(doctor._main, [])
         self.assertEqual(rc, 1)

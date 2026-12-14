@@ -37,6 +37,16 @@ only the selected companions. Inspect candidate packages before passing `--compa
 Unity prep skips a package with a bundled shader install until you strip the install and select
 the stripped package.
 
+**Prep each package of a combined outfit separately.** Prep selects one FBX per call.
+Point `AVATAR_PIPELINE_LIBRARY` at a writable outfit library before running prep.
+Keep the two source FBXs for the staged graft and for the paired layer audit.
+
+```powershell
+$env:AVATAR_PIPELINE_LIBRARY = "D:/Outfits/Library"
+python tools/run.py prep "ExampleTop.zip" --name ExampleTop
+python tools/run.py prep "ExampleBottom.zip" --name ExampleBottom
+```
+
 **Render an asset before deciding what it is.**
 Download and archive names lie. A file named for one garment turned out to be a different
 piece more than once. A quick multi-angle render settles it before you wire anything.

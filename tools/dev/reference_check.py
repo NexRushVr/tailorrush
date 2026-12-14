@@ -64,7 +64,7 @@ def resolve_menu_paths(cs_sources):
                 menus.add(val.strip())
     return menus
 MENU_REF_RE = re.compile(r"Tools/Avatar Pipeline/[^`\"'\n|]*")
-RUNPY_RE = re.compile(r"tools/run\.py\"?\s+([a-z_]+)")
+RUNPY_RE = re.compile(r"tools/run\.py\"?\s+([a-z_-]+)")
 CS_REF_RE = re.compile(r"\bAvatarPipeline(?:\.[A-Z][A-Za-z]+)+\.([A-Z][A-Za-z]+)\b")
 PATH_REF_RE = re.compile(r"(?:\$\{CLAUDE_PLUGIN_ROOT\}/|`)((?:tools|docs|examples|skills)/[A-Za-z0-9_./\\-]+)")
 
@@ -111,7 +111,7 @@ def main() -> int:
                 if not ok:
                     problems.append(f"{rel}:{n}: unknown menu path '{ref}'")
             for mod in RUNPY_RE.findall(line):
-                if mod not in modules:
+                if mod.replace("-", "_") not in modules:
                     problems.append(f"{rel}:{n}: tools/run.py module '{mod}' has no CLI")
             for m in re.finditer(r"\bAvatarPipeline(?:\.[A-Za-z]+)+", line):
                 parts = m.group(0).split(".")

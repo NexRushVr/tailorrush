@@ -9,6 +9,8 @@ audit again.
 
 Per pose and garment the report gives:
   buried / deepest_mm   verts deeper than --buried-mm under the posed body
+  triangle_intersections  crossing garment/body triangle pairs, including crossings
+                          with zero buried vertices (coplanar touches excluded)
   motion                verts buried in this pose that are NOT buried at rest (what
                         the motion causes, independent of rest-pose clipping)
   max_stretch           worst edge length ratio posed / rest (2.0 = an edge doubled)
@@ -50,6 +52,7 @@ def build_parser():
     p = C.make_parser(TOOL, __doc__)
     C.add_garment_args(p, "default: every mesh except the body, face and --exclude")
     C.add_name_args(p)
+    C.add_collision_args(p)
     p.add_argument("--poses", help="pose JSON (default: fit/poses_default.json)")
     p.add_argument("--bone-map", help='JSON file or inline JSON mapping roles to bones, e.g. \'{"LeftLowerArm": "Elbow_L"}\'')
     p.add_argument("--pose", action="append", default=[], help="only these poses (repeatable; default: all)")
@@ -68,14 +71,19 @@ def build_parser():
     return p
 
 
-def eval_mesh(obj, dg):
+def eval_mesh(obj, dg, *, with_edges=False):
     ev = obj.evaluated_get(dg)
     me = ev.to_mesh()
-    mw = ev.matrix_world
-    verts = [mw @ v.co for v in me.vertices]
-    polys = [tuple(p.vertices) for p in me.polygons]
-    edges = [tuple(e.vertices) for e in me.edges]
-    return verts, polys, edges, ev
+    try:
+        mw = ev.matrix_world
+        verts = [mw @ v.co for v in me.vertices]
+        me.calc_loop_triangles()
+        tris = [tuple(t.vertices) for t in me.loop_triangles]
+        tree = BVHTree.FromPolygons(verts, tris, all_triangles=True)
+        edges = [tuple(e.vertices) for e in me.edges] if with_edges else []
+        return (tree, verts, tris), edges
+    finally:
+        ev.to_mesh_clear()
 
 
 def setup_render(scene, body, show, width, height):
@@ -115,8 +123,10 @@ def swing_poses(arm, sets):
     return poses
 
 
-def measure(garment, dg, bvh, buried_m, rest):
-    verts, _polys, edges, ev = eval_mesh(garment, dg)
+def measure(garment, dg, body_surface, buried_m, rest):
+    garment_surface, edges = eval_mesh(garment, dg, with_edges=True)
+    _tree, verts, _tris = garment_surface
+    bvh = body_surface[0]
     buried = set()
     deepest = 0.0
     for i, co in enumerate(verts):
@@ -128,8 +138,8 @@ def measure(garment, dg, bvh, buried_m, rest):
         if d < -buried_m:
             buried.add(i)
             deepest = max(deepest, -d)
-    ev.to_mesh_clear()
-    out = {"buried": len(buried), "deepest_mm": C.mm(deepest), "verts": len(verts)}
+    out = {"buried": len(buried), "deepest_mm": C.mm(deepest), "verts": len(verts),
+           "triangle_intersections": C.triangle_crossings(garment_surface, body_surface)}
     if rest is not None:
         rest_buried, rest_len = rest
         out["motion"] = len(buried - rest_buried)
@@ -142,10 +152,10 @@ def measure(garment, dg, bvh, buried_m, rest):
 
 def main():
     args = C.parse_args(build_parser())
-    body = C.get_body(args)
-    face = C.get_face(args)
+    surfaces = C.collision_objects(args)
+    body = surfaces[0]
     arm = C.get_armature(args)
-    garments = C.select_garments(args, skip=(body, face), default_all=True)
+    garments = C.select_garments(args, skip=surfaces, default_all=True)
     if args.heels_key:
         C.require_shape_key(body, args.heels_key, "--heels-key")
     poses, used_map = ({}, {}) if args.no_file_poses else C.load_poses(arm, args.poses, args.bone_map,
@@ -159,8 +169,16 @@ def main():
     scene = bpy.context.scene
     renders = []
     if args.render_dir:
+        if any(os.path.basename(name) != name or ":" in name for name in poses):
+            raise C.PipelineError("pose names must not contain paths")
         os.makedirs(os.path.abspath(args.render_dir), exist_ok=True)
-        show = {body.name} | {g.name for g in garments} | ({face.name} if face else set())
+        show = {o.name for o in surfaces + garments}
+        if os.environ.get("AVATAR_PIPELINE_CPU_RENDER") == "1":
+            from render_fit_sheet import PALETTE, SKIN
+            for o in surfaces:
+                o.color = (*SKIN, 1.0)
+            for i, o in enumerate(garments):
+                o.color = (*PALETTE[i % len(PALETTE)], 1.0)
         cam, sun, target, dist = setup_render(scene, body, show, args.width, args.height)
 
     saved_keys = C.set_shape_key([body] + garments, args.heels_key, 1.0) if args.heels_key else []
@@ -170,27 +188,24 @@ def main():
         # rest baseline: what is already buried without motion, and rest edge lengths
         state.clear()
         dg = bpy.context.evaluated_depsgraph_get()
-        bverts, bpolys, _e, bev = eval_mesh(body, dg)
-        bvh = BVHTree.FromPolygons(bverts, bpolys)
-        bev.to_mesh_clear()
+        body_surface = C.collision_surface(surfaces)
         rest = {}
         for g in garments:
-            r, buried, lens = measure(g, dg, bvh, buried_m, None)
+            r, buried, lens = measure(g, dg, body_surface, buried_m, None)
             rest[g.name] = (buried, lens)
             rest_rep[g.name] = r
         for pose_name, spec in poses.items():
             state.apply(spec)
             achieved[pose_name] = state.achieved(spec)
             dg = bpy.context.evaluated_depsgraph_get()
-            bverts, bpolys, _e, bev = eval_mesh(body, dg)
-            bvh = BVHTree.FromPolygons(bverts, bpolys)
-            bev.to_mesh_clear()
+            body_surface = C.collision_surface(surfaces)
             rep = {}
             for g in garments:
-                rep[g.name] = measure(g, dg, bvh, buried_m, rest[g.name])[0]
+                rep[g.name] = measure(g, dg, body_surface, buried_m, rest[g.name])[0]
             report[pose_name] = rep
-            print("  %-14s %s" % (pose_name, ", ".join("%s %d/%.1fmm motion %d stretch x%.2f" % (
-                k, v["buried"], v["deepest_mm"], v["motion"], v["max_stretch"]) for k, v in rep.items())))
+            print("  %-14s %s" % (pose_name, ", ".join("%s %d/%.1fmm motion %d stretch x%.2f crossings %d" % (
+                k, v["buried"], v["deepest_mm"], v["motion"], v["max_stretch"],
+                v["triangle_intersections"]) for k, v in rep.items())))
             if args.render_dir:
                 for tag, yaw in (("back", 180.0), ("front34", -45.0)):
                     C.aim_camera(cam, target, yaw, dist)
@@ -198,7 +213,8 @@ def main():
                     sun.rotation_euler = Euler((math.radians(55), 0, math.radians(20 + yaw)))
                     path = os.path.join(os.path.abspath(args.render_dir), "%s_%s.png" % (pose_name, tag))
                     scene.render.filepath = path
-                    bpy.ops.render.render(write_still=True)
+                    with C.preview(scene):
+                        bpy.ops.render.render(write_still=True)
                     renders.append(path)
     finally:
         state.restore()

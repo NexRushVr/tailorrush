@@ -158,12 +158,27 @@ class TestRunBlenderCommand(HermeticTestCase):
         self.assertEqual(Path(pairs["--out-blend"]),
                          profile.blender_base_dir / "ExampleBaseExampleOutfit.blend")
 
-    def test_cli_forwards_no_orient_rotation_after_separator(self):
+    def test_cli_disables_previews_and_preserves_blender_error(self):
         exe = write(self.tmp / "blender.exe", data=b"")
         make_profile(self, blender_exe=exe.as_posix())
         fbx = write(self.tmp / "ExampleOutfit.fbx", data=b"")
         launch = self.patch("orchestrator.blender_launch.launch",
-                            return_value=blender_launch.LaunchResult(0, {}, None))
+                            return_value=blender_launch.LaunchResult(2, None, "automatic fit rejected"))
+        self.patch_object(sys, "argv", ["run.py", "ExampleOutfit", str(fbx), "--no-previews"])
+        output = io.StringIO()
+        self.patch_object(sys, "stdout", output)
+        self.assertEqual(run_blender._main(), 1)
+        self.assertEqual(launch.call_args.args[0][-1], "--no-previews")
+        self.assertIn("automatic fit rejected", output.getvalue())
+
+    def test_cli_forwards_no_orient_rotation_after_separator(self):
+        exe = write(self.tmp / "blender.exe", data=b"")
+        make_profile(self, blender_exe=exe.as_posix())
+        fbx = write(self.tmp / "ExampleOutfit.fbx", data=b"")
+        def verified(cmd, **kwargs):
+            write(Path(cmd[cmd.index("--out-fbx") + 1]), "verified")
+            return blender_launch.LaunchResult(0, {"export_verified": True}, None)
+        launch = self.patch("orchestrator.blender_launch.launch", side_effect=verified)
         self.patch_object(sys, "argv", ["run.py run_blender", "ExampleOutfit", str(fbx),
                                        "--no-orient-rotation"])
         self.patch_object(sys, "stdout", io.StringIO())

@@ -56,11 +56,12 @@ def capture(outfit_name: str | None, *, project: Path | str | None = None,
     """Run the capture for ``outfit_name``'s project (None = base project).
     Returns the sheet path. Raises on failure."""
     profile = profile or profiles.get_active_profile()
+    base = profile.require_unity()
     if outfit_name:
         target = Path(project) if project else paths.unity_project_for(outfit_name, profile)
         asset_dir = profile.avatar_name(outfit_name)
     else:
-        target = profile.unity_base_project
+        target = base
         asset_dir = profile.name
     if not (target / "Assets").exists():
         raise FileNotFoundError(f"Unity project missing: {target}")

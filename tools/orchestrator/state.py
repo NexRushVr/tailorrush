@@ -166,15 +166,16 @@ def scan_clone_blueprints(profile=None) -> dict:
     """
     from . import profiles
     profile = profile or profiles.get_active_profile()
+    base = profile.require_unity()
     scene_rel = Path(profile.unity_main_scene)
-    base_ids = _scene_blueprints(profile.unity_base_project / scene_rel)
+    base_ids = _scene_blueprints(base / scene_rel)
     base_id = next(iter(base_ids)) if len(base_ids) == 1 else None
     root = paths.unity_projects_root(profile)
 
     clones = []
     if not root.is_dir():
         return {"base_id": base_id, "clones": clones}
-    base_norm = str(profile.unity_base_project.resolve()).lower()
+    base_norm = str(base.resolve()).lower()
     for d in sorted(root.iterdir()):
         if not d.is_dir() or str(d.resolve()).lower() == base_norm:
             continue

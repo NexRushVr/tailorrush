@@ -48,7 +48,7 @@ DEFAULT_HOME_NAME = ".avatar-pipeline"
 TERMS_FILE = "name_scan_terms.txt"
 LOCAL_LABEL = "local term"
 
-SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", "scratch"}
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", ".pytest_cache", "scratch"}
 
 # Exact substrings removed from a line before matching.
 ALLOWED_SUBSTRINGS = [
@@ -182,6 +182,11 @@ def is_link(path: Path) -> bool:
     )
 
 
+def is_python_cache(name: str) -> bool:
+    folded = name.casefold()
+    return folded == "__pycache__" or folded.endswith((".pyc", ".pyo"))
+
+
 def iter_entries(root: Path):
     """Use Git's publishable paths at the repo root, or walk a standalone export."""
     if root == REPO and (root / ".git").exists():
@@ -209,13 +214,13 @@ def iter_entries(root: Path):
 
     if is_link(root):
         return
-    if not root.is_dir():
+    if is_python_cache(root.name) or not root.is_dir():
         yield root
         return
     for path in sorted(root.iterdir()):
         if path.name not in SKIP_DIRS and not re.search(r"\.bak-\d{8}$", path.name):
             yield path
-            if not is_link(path) and path.is_dir():
+            if not is_python_cache(path.name) and not is_link(path) and path.is_dir():
                 yield from iter_entries(path)
 
 
@@ -247,6 +252,10 @@ def scan(paths: list[Path], patterns: list[tuple[str, re.Pattern[str]]] | None =
                 continue
             seen.add(path)
             if any(parent in redacted_dirs for parent in path.parents):
+                continue
+            if is_python_cache(path.name):
+                print("name_scan: [redacted path]: Python cache or bytecode in release files")
+                findings += 1
                 continue
             name_findings = list(scan_text(path.name, patterns))
             if name_findings:

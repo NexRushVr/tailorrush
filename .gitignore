@@ -45,6 +45,7 @@ obj/
 UserSettings/
 
 # Local renders and scratch output
+/fit-review/
 renders/
 scratch/
 *.log

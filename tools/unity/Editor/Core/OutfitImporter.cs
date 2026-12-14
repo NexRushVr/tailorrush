@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using UnityEditor;
 using UnityEngine;
 
@@ -8,6 +10,44 @@ namespace AvatarPipeline
 {
     public static class OutfitImporter
     {
+        // FileAttributes exposes reparse points, but hard links need the Windows link count.
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileInfoByHandle
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfoByHandle info);
+
+        static void CheckAsset(string relative)
+        {
+            if (string.IsNullOrEmpty(relative) || !relative.StartsWith("Assets/", StringComparison.Ordinal))
+                throw new IOException("Expected a project path under Assets/.");
+            var path = Directory.GetCurrentDirectory();
+            foreach (var part in relative.Split('/'))
+            {
+                if (part.Length == 0 || part.TrimEnd(' ', '.') != part || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    throw new IOException("Unsafe project asset path: " + relative);
+                path = Path.Combine(path, part);
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(path); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Linked project asset path: " + path);
+            }
+            if (!File.Exists(path)) return;
+            using (var file = File.OpenRead(path))
+            {
+                FileInfoByHandle info;
+                if (!GetFileInformationByHandle(file.SafeFileHandle, out info) || info.Links != 1)
+                    throw new IOException("Shared or unverifiable project file: " + path);
+            }
+        }
+
         /// <summary>
         /// Project-relative asset path the outfit FBX is imported to:
         /// &lt;unity_outfit_import_dir&gt;/&lt;avatar_name or outfit_name&gt;.fbx.
@@ -18,7 +58,16 @@ namespace AvatarPipeline
             if (!dir.StartsWith("Assets/", StringComparison.Ordinal) && dir != "Assets")
                 throw new Exception($"unity_outfit_import_dir must be a project folder under Assets/ (got '{dir}')");
             var baseName = string.IsNullOrEmpty(args.avatar_name) ? args.outfit_name : args.avatar_name;
-            return $"{dir}/{baseName}.fbx";
+            if (string.IsNullOrEmpty(baseName) || baseName.Contains("/") || baseName.Contains("\\")
+                || string.IsNullOrEmpty(args.scene_path) || !args.scene_path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Invalid prepared scene or FBX name.");
+            var scene = args.scene_path.Replace('\\', '/');
+            var destination = dir + "/" + baseName + ".fbx";
+            CheckAsset(scene);
+            CheckAsset(scene + ".meta");
+            CheckAsset(destination);
+            CheckAsset(destination + ".meta");
+            return destination;
         }
 
         /// <summary>

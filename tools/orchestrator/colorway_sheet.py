@@ -181,11 +181,12 @@ def render(outfit_name: str | None, *, project: Path | str | None = None, hide: 
            timeout_s: int = 900, profile: "profiles.Profile | None" = None, do_stitch: bool = True) -> Path:
     """Run the Unity capture for ``outfit_name``'s project (None = base project), then stitch."""
     profile = profile or profiles.get_active_profile()
+    base = profile.require_unity()
     if outfit_name:
         target = Path(project) if project else paths.unity_project_for(outfit_name, profile)
         asset_dir = profile.avatar_name(outfit_name)
     else:
-        target = Path(project) if project else profile.unity_base_project
+        target = Path(project) if project else base
         asset_dir = profile.name
     if not (target / "Assets").exists():
         raise FileNotFoundError(f"Unity project missing: {target}")

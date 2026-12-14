@@ -310,12 +310,14 @@ def main():
     fbx = os.path.join(out_dir, "synth_vendor.fbx")
     blend = os.path.join(out_dir, "synth_base.blend")
 
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.read_homefile(use_factory_startup=True, load_ui=False, use_empty=True)
     varm = build_armature("VendorRig", vendor=True)
     top, wrap, heels, buckle = build_vendor(varm)
     export_fbx(fbx, {varm, top, wrap, heels, buckle}, varm)
+    export_fbx(os.path.join(out_dir, "synth_top.fbx"), {varm, top}, varm)
+    export_fbx(os.path.join(out_dir, "synth_wrap.fbx"), {varm, wrap}, varm)
 
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.read_homefile(use_factory_startup=True, load_ui=False, use_empty=True)
     arm = build_armature("SynthRig", vendor=False)
     body = build_body(arm)
     bpy.ops.wm.save_as_mainfile(filepath=blend)

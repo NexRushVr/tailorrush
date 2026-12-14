@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import filecmp
 import json
+from fit_provenance import _digest, export_origin
 import os
 import re
 import shutil
@@ -103,6 +104,39 @@ def _posix(p: Path | str) -> str:
 # Target selection
 # ---------------------------------------------------------------------------
 
+def _asset_target(project, relative):
+    """Validate every existing component before writing through an Assets path."""
+    parts = relative.replace("\\", "/").split("/")
+    if (len(parts) < 2 or parts[0] != "Assets"
+            or any(not p or p.endswith((".", " ")) or ":" in p for p in parts)):
+        raise ValueError(f"Unsafe project asset path: {relative!r}. Choose a path under Assets/.")
+    target = Path(project)
+    for part in parts:
+        target /= part
+        if os.path.lexists(target) and _is_reparse_point(target):
+            raise ValueError(f"Linked project asset path: {target}. Use a separate copy.")
+    if not _is_within(target.resolve(), (Path(project) / "Assets").resolve()):
+        raise ValueError(f"Unsafe project asset path: {relative!r}")
+    if target.is_file() and target.stat().st_nlink > 1:
+        raise ValueError(f"Shared project asset file: {target}. Use a separate copy.")
+    return target
+
+
+def validate_wiring(project, data):
+    """Mirror OutfitImporter.AssetPathFor, including its empty-field defaults."""
+    folder = data.get("unity_outfit_import_dir") or profiles.DEFAULT_OUTFIT_IMPORT_DIR
+    name = data.get("avatar_name") or data["outfit_name"]
+    scene = data.get("scene_path")
+    if (not isinstance(scene, str) or not scene.lower().endswith(".unity")
+            or not isinstance(folder, str) or not isinstance(name, str) or not name
+            or "/" in name or "\\" in name):
+        raise ValueError("Invalid prepared scene or FBX name. Prepare the project again.")
+    dest = folder.replace("\\", "/").rstrip("/") + "/" + name + ".fbx"
+    for relative in (scene, dest):
+        _asset_target(project, relative)
+        _asset_target(project, relative + ".meta")
+
+
 def target_project(outfit_name: str, *, mode: str = MODE_CLONE, project: Path | str | None = None,
                    profile: "profiles.Profile | None" = None) -> Path:
     """Return the Unity project an outfit run works in (no side effects).
@@ -112,6 +146,7 @@ def target_project(outfit_name: str, *, mode: str = MODE_CLONE, project: Path | 
     than the profile's base project.
     """
     profile = profile or profiles.get_active_profile()
+    base = profile.require_unity()
     if mode == MODE_CLONE:
         if project is not None:
             raise ValueError("--project is only used with --mode in-place")
@@ -123,11 +158,18 @@ def target_project(outfit_name: str, *, mode: str = MODE_CLONE, project: Path | 
         if not (p / "Assets").is_dir() or not (p / "ProjectSettings").is_dir():
             raise FileNotFoundError(
                 f"not a Unity project (needs Assets/ and ProjectSettings/): {p}")
-        if _is_within(p.resolve(), profile.unity_base_project.resolve()) or _is_within(
-                profile.unity_base_project.resolve(), p.resolve()):
+        if _is_within(p.resolve(), base.resolve()) or _is_within(base.resolve(), p.resolve()):
             raise ValueError(
                 f"refusing to wire an outfit into the profile's base project {p} - it is the "
                 "template every clone copies. Use --mode clone, or point --project at a copy.")
+        for target in (paths.editor_install_dir(p), paths.args_file(p), p / LEGACY_TEMP_ARGS,
+                       p / "Logs", p / profile.unity_main_scene, p / profile.unity_outfit_import_dir):
+            if not _is_within(target.resolve(), p.resolve()):
+                raise ValueError("project write path resolves outside the selected copy")
+            if target.is_file() and target.stat().st_nlink > 1:
+                raise ValueError("project write path is a shared file")
+        if paths.editor_install_dir(p).is_dir():
+            _assert_plain_tree(paths.editor_install_dir(p))
         return p
     raise ValueError(f"unknown mode {mode!r} (expected one of: {', '.join(MODES)})")
 
@@ -234,6 +276,8 @@ def _assert_plain_tree(root: Path) -> None:
             raise ValueError(f"refusing to replace a clone that contains a link: {current}")
         if current.is_dir():
             pending.extend(current.iterdir())
+        elif current.stat().st_nlink > 1:
+            raise ValueError(f"refusing to modify a shared file: {current}")
 
 
 def _package_files(root: Path) -> set[Path]:
@@ -349,7 +393,7 @@ def clone_project(outfit_name: str, *, force: bool = False,
     Returns ``{"project", "packages_backfilled", "excluded_duplicates"}``.
     """
     profile = profile or profiles.get_active_profile()
-    src = profile.unity_base_project
+    src = profile.require_unity(scene=False)
     dst = paths.unity_project_for(outfit_name, profile)
     duplicates = find_duplicate_editor_scripts(src)
     excluded: list[Path] = []
@@ -554,7 +598,7 @@ def refresh_base_editor_scripts(profile: "profiles.Profile | None" = None) -> Pa
     ``python tools/run.py unity_runner --refresh-base``
     """
     profile = profile or profiles.get_active_profile()
-    base = profile.unity_base_project
+    base = profile.require_unity(scene=False)
     if not (base / "Assets").is_dir():
         raise FileNotFoundError(f"Base Unity project missing Assets/: {base}")
     info = install_editor_scripts(base)
@@ -643,6 +687,7 @@ def write_args_file(
     ``unity.strip_contact_prefixes`` at run time.
     """
     profile = profile or profiles.get_active_profile()
+    profile.require_unity()
     project = Path(unity_project)
     if companion_unitypackages is None:
         companion_unitypackages = []
@@ -671,9 +716,13 @@ def write_args_file(
             preserve_blueprint_id = prior
             print(f"[unity_runner] auto-restoring blueprint_id={prior} for {outfit_name} from the ledger")
 
+    origin, source_hash = export_origin(Path(outfit_fbx), paths.blender_out_fbx(outfit_name, profile))
     payload = {
         "outfit_name": outfit_name,
+        "export_origin": origin,
+        "automatic_source_sha256": source_hash,
         "outfit_fbx": _posix(outfit_fbx),
+        "outfit_sha256": _digest(Path(outfit_fbx)) if Path(outfit_fbx).is_file() else "",
         "avatar_name": profile.avatar_name(outfit_name),
         "avatar_root_name": avatar_root_name or "",
         # Both spellings: the contract name is "profile"; "profile_name" is
@@ -695,6 +744,7 @@ def write_args_file(
         "disable_other_outfit_toggles": bool(disable_other_outfit_toggles),
         "strip_contact_prefixes": [str(p) for p in (strip_contact_prefixes or [])],
     }
+    validate_wiring(project, payload)
     body = json.dumps(payload, indent=2)
 
     # Durable: Library/AvatarPipeline/ - Unity does not wipe this
@@ -756,59 +806,87 @@ def extract_unitypackage_to_assets(unitypackage: Path | str, unity_project: Path
     Entries that would land outside Assets/ are skipped. A package containing
     a known bundled install is skipped in full. Returns the number of files extracted.
     """
-    unitypackage = Path(unitypackage)
-    if not unitypackage.exists():
-        raise FileNotFoundError(unitypackage)
+    with tempfile.TemporaryDirectory() as td:
+        plan = {}
+        count = _stage_package(Path(unitypackage), Path(td), plan)
+        _check_companions(plan, Path(unity_project))
+        _copy_companions(plan, Path(unity_project))
+        return count
 
-    assets_root = Path(unity_project) / "Assets"
-    extracted = 0
 
-    with tempfile.TemporaryDirectory() as td_str:
-        td = Path(td_str)
-        with tarfile.open(unitypackage, "r:gz") as tf:
-            tf.extractall(td, members=[m for m in tf.getmembers() if _safe_tar_member(m)])
-        # Inspect the exact paths that would be copied before writing any project files.
-        entries: list[tuple[Path, Path]] = []
-        for guid_dir in td.iterdir():
-            if not guid_dir.is_dir():
-                continue
-            pathname_file = guid_dir / "pathname"
-            if not pathname_file.exists():
-                continue
-            try:
-                rel = pathname_file.read_text(encoding="utf-8").strip().splitlines()[0]
-            except Exception:
-                continue
-            rel = rel.replace("\\", "/")
-            # Strip "Assets/" prefix if present (it usually is)
-            if rel.lower().startswith("assets/"):
-                rel = rel[len("Assets/"):]
-            target = assets_root / rel
-            if os.path.isabs(rel) or not _is_within(target, assets_root) or _same_path(target, assets_root):
-                print(f"[unity_runner] skipping unsafe package path {rel!r} in {unitypackage.name}")
-                continue
-            entries.append((guid_dir, target))
+def _conflict(path, first, second):
+    raise ValueError(f"Companion conflict at {path}: {first} and {second} differ. "
+                     "Inspect both files and their GUIDs. Select one package with prep --companion "
+                     "or resolve the paths in separate copies before retrying.")
 
-        bundled = bundled_installs([
-            target.resolve().relative_to(assets_root.resolve()).as_posix()
-            for _, target in entries
-        ])
-        if bundled:
-            folders = ", ".join("Assets/" + entry["prefix"] for entry in bundled)
-            print(f"[unity_runner] skipped {unitypackage.name}: bundled install in {folders}. "
-                  "Inspect and strip it before selecting the package with prep --companion.")
-            return 0
 
-        for guid_dir, target in entries:
-            asset_file = guid_dir / "asset"
-            meta_file = guid_dir / "asset.meta"
+def _stage_package(unitypackage, td, plan):
+    """Keep asset and metadata files in scratch until all purchases agree."""
+    td.mkdir(exist_ok=True)
+    with tarfile.open(unitypackage, "r:gz") as tf:
+        tf.extractall(td, members=[m for m in tf.getmembers() if _safe_tar_member(m)])
+    # Inspect the exact paths that would be copied before writing any project files.
+    entries: list[tuple[Path, Path]] = []
+    for guid_dir in td.iterdir():
+        if not guid_dir.is_dir():
+            continue
+        pathname_file = guid_dir / "pathname"
+        if not pathname_file.exists():
+            continue
+        try:
+            rel = pathname_file.read_text(encoding="utf-8").strip().splitlines()[0]
+        except Exception:
+            continue
+        rel = rel.replace("\\", "/")
+        # Strip "Assets/" prefix if present (it usually is)
+        if rel.lower().startswith("assets/"):
+            rel = rel[len("Assets/"):]
+        target = Path("Assets") / rel
+        if not rel or Path(rel).anchor or ".." in target.parts or target == Path("Assets"):
+            print(f"[unity_runner] skipping unsafe package path {rel!r} in {unitypackage.name}")
+            continue
+        entries.append((guid_dir, target))
+    bundled = bundled_installs([
+        target.relative_to("Assets").as_posix()
+        for _, target in entries
+    ])
+    if bundled:
+        folders = ", ".join("Assets/" + entry["prefix"] for entry in bundled)
+        print(f"[unity_runner] skipped {unitypackage.name}: bundled install in {folders}. "
+              "Inspect and strip it before selecting the package with prep --companion.")
+        return 0
+    count = 0
+    for guid_dir, target in entries:
+        for suffix in ("", ".meta"):
+            src = guid_dir / ("asset" + suffix)
+            if not src.is_file():
+                continue
+            dest = target.with_name(target.name + suffix)
+            if dest in plan:
+                previous, package = plan[dest]
+                if _digest(previous) != _digest(src):
+                    _conflict(dest, package, unitypackage)
+            else:
+                plan[dest] = (src, unitypackage)
+            if not suffix:
+                count += 1
+    return count
+
+
+def _check_companions(plan, project):
+    for path, (src, package) in plan.items():
+        target = _asset_target(project, path.as_posix())
+        if (target.exists() and (not target.is_file() or _digest(target) != _digest(src))
+                or any(p in plan or (project / p).is_file() for p in path.parents)):
+            _conflict(path, package, "another asset or existing project file")
+
+
+def _copy_companions(plan, project):
+    for path, (src, _) in plan.items():
+        target = project / path
+        if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            if asset_file.exists():
-                shutil.copy2(asset_file, target)
-                extracted += 1
-            if meta_file.exists():
-                shutil.copy2(meta_file, target.parent / (target.name + ".meta"))
-    return extracted
+            shutil.copy2(src, target)
 
 
 def _apply_favorites_if_enabled(dst: Path) -> None:
@@ -863,6 +941,7 @@ def prepare(
     force: bool = False,
     graft_new_bones: bool = False,
     avatar_root_name: str = "",
+    companion_sources=(),
     profile: "profiles.Profile | None" = None,
 ) -> dict:
     """All file-IO work needed before driving Unity. Returns a small dict the
@@ -877,45 +956,70 @@ def prepare(
     """
     profile = profile or profiles.get_active_profile()
     dst = target_project(outfit_name, mode=mode, project=project, profile=profile)
+    validate_wiring(dst, dict(scene_path=profile.unity_main_scene,
+                              unity_outfit_import_dir=profile.unity_outfit_import_dir,
+                              avatar_name=profile.avatar_name(outfit_name), outfit_name=outfit_name))
     fbx = Path(outfit_fbx)
     if not fbx.is_file():
         print(f"[prepare] warning: outfit FBX does not exist (yet): {fbx}")
 
-    excluded: list[str] = []
-    packages_backfilled = False
-    if mode == MODE_CLONE:
-        info = clone_project(outfit_name, force=force, profile=profile)
-        dst = info["project"]
-        excluded = info["excluded_duplicates"]
-        packages_backfilled = info["packages_backfilled"]
-    else:
-        duplicates = find_duplicate_editor_scripts(dst)
-        if duplicates:
-            listing = "\n  ".join(str(d) for d in duplicates)
-            raise RuntimeError(
-                "these scripts duplicate types the pipeline installs into "
-                f"{paths.EDITOR_INSTALL_RELATIVE.as_posix()} and would fail compilation (CS0101); "
-                f"delete them (or move them out of Assets/) first:\n  {listing}")
-        if not (dst / profile.unity_main_scene).is_file():
-            raise FileNotFoundError(
-                f"scene {profile.unity_main_scene} not found in {dst} (in-place mode opens the "
-                "profile's unity_main_scene)")
-        if not avatar_root_name:
-            print(f"[prepare] note: no --avatar-root given; the scene must hold exactly one avatar "
-                  f"root, and Unity renames it to {profile.avatar_name(outfit_name)!r}")
+    selected = {}
+    for name in companion_sources or [outfit_name]:
+        entry = paths.outfit_dir(name).resolve()
+        if (not name or Path(name).name != name or entry.parent != paths.outfits_library().resolve()
+                or (companion_sources and not paths.outfit_metadata_path(name).is_file())):
+            raise ValueError(f"unknown companion source {name!r}. Run prep for this purchase first.")
+        packages = _discover_companion_unitypackages(name)
+        if companion_sources:
+            recorded = prep.read_metadata(name).get("selected_unitypackages")
+            if isinstance(recorded, list) and set(recorded) != {p.name for p in packages}:
+                raise ValueError(f"missing selected companion in {name!r}, check prep metadata")
+        for package in packages:
+            if not _is_within(package.resolve(), entry):
+                raise ValueError("companion resolves outside its library entry")
+            selected[package.resolve()] = package
+
+    with tempfile.TemporaryDirectory() as scratch:
+        plan, companions = {}, []
+        extracted_total = 0
+        for i, pkg in enumerate(selected.values()):
+            n = _stage_package(pkg, Path(scratch) / str(i), plan)
+            extracted_total += n
+            if n:
+                companions.append(pkg)
+        # A new clone inherits the template's assets. Detect conflicts even
+        # before creating it, and check the actual destination before copying.
+        if mode == MODE_CLONE:
+            _check_companions(plan, profile.require_unity())
+        excluded: list[str] = []
+        packages_backfilled = False
+        if mode == MODE_CLONE:
+            info = clone_project(outfit_name, force=force, profile=profile)
+            dst = info["project"]
+            excluded = info["excluded_duplicates"]
+            packages_backfilled = info["packages_backfilled"]
+        else:
+            duplicates = find_duplicate_editor_scripts(dst)
+            if duplicates:
+                listing = "\n  ".join(str(d) for d in duplicates)
+                raise RuntimeError(
+                    "these scripts duplicate types the pipeline installs into "
+                    f"{paths.EDITOR_INSTALL_RELATIVE.as_posix()} and would fail compilation (CS0101); "
+                    f"delete them (or move them out of Assets/) first:\n  {listing}")
+            if not (dst / profile.unity_main_scene).is_file():
+                raise FileNotFoundError(
+                    f"scene {profile.unity_main_scene} not found in {dst} (in-place mode opens the "
+                    "profile's unity_main_scene)")
+            if not avatar_root_name:
+                print(f"[prepare] note: no --avatar-root given; the scene must hold exactly one avatar "
+                      f"root, and Unity renames it to {profile.avatar_name(outfit_name)!r}")
+
+        _check_companions(plan, dst)
+        _copy_companions(plan, dst)
 
     scripts = install_editor_scripts(dst)
     if mode == MODE_CLONE:
         _apply_favorites_if_enabled(dst)
-
-    companions = []
-    extracted_total = 0
-    for pkg in _discover_companion_unitypackages(outfit_name):
-        n = extract_unitypackage_to_assets(pkg, dst)
-        extracted_total += n
-        if n:
-            companions.append(pkg)
-        print(f"[prepare] extracted {n} files from {pkg.name}")
 
     args_path = write_args_file(
         dst,
@@ -993,6 +1097,8 @@ def _main(argv: list[str] | None = None) -> int:
                     help="clone mode: delete and re-clone an existing project")
     ap.add_argument("--graft-new-bones", action="store_true",
                     help="graft the outfit's extra bones onto the avatar (checkpoint flow)")
+    ap.add_argument("--companion-source", action="append", default=[], metavar="NAME",
+                    help="read selected material packages from this prep entry (repeat per purchase)")
     ap.add_argument("--refresh-base", action="store_true",
                     help="reinstall current editor scripts into the BASE project and exit")
     args = ap.parse_args(argv)
@@ -1003,7 +1109,7 @@ def _main(argv: list[str] | None = None) -> int:
         if not args.outfit_name or not args.outfit_fbx:
             ap.error("outfit_name and outfit_fbx are required (or use --refresh-base)")
         info = prepare(args.outfit_name, Path(args.outfit_fbx), mode=args.mode,
-                       project=args.project, force=args.force,
+                       project=args.project, force=args.force, companion_sources=args.companion_source,
                        graft_new_bones=args.graft_new_bones, avatar_root_name=args.avatar_root)
     except (FileNotFoundError, FileExistsError, ValueError, RuntimeError, profiles.ProfileError) as e:
         print(f"ERROR: {e}")

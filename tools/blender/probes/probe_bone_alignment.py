@@ -7,10 +7,9 @@ Strategy:
   2. Import the outfit FBX into the same scene with the pipeline's own import
      (same flags, same active-object workaround) so the vendor armature is
      exactly what the pipeline would see. Nothing is saved.
-  3. For every bone name that exists in BOTH armatures, compare world-space
-     head positions.
-  4. Report the per-axis median offset align_to_avatar would apply, offset
-     statistics, and a Hips + Head two-anchor scale/translation solve.
+  3. Compare exact matches and common humanoid aliases in world space.
+  4. Report the exact-name offset the automatic aligner uses and a separate
+     scale/translation diagnostic using the available humanoid anchors.
 
 If shared bones sit within a few millimetres, vendor weights may already suit the base.
 A uniform offset is handled by align_to_avatar. A broad spread suggests checking
@@ -25,23 +24,16 @@ import os
 import sys
 
 import bpy  # type: ignore
+from mathutils import Vector  # type: ignore
+from statistics import median
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.dirname(_HERE))
 import _probe_util as pu  # noqa: E402
 
-# Humanoid spine-chain anchors listed first in the comparison table.
-ANCHOR_PRIORITY = [
-    "Hips", "Pelvis", "Root",
-    "Spine", "Spine1",
-    "Chest", "UpperChest", "Spine2",
-    "Neck",
-    "Head",
-    "LeftShoulder", "RightShoulder",
-    "LeftUpperArm", "RightUpperArm", "LeftArm", "RightArm",
-    "LeftUpperLeg", "RightUpperLeg", "LeftLeg", "RightLeg",
-]
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "fit"))
+from _humanoid import PROBE_ROLES, probe_anchors, probe_scale  # noqa: E402
 
 
 def _v(vec, nd=4):
@@ -74,6 +66,8 @@ def main():
     if not imported_armatures:
         raise RuntimeError("no armature came in with the FBX (mesh-only FBX: the pipeline "
                            "aligns those from vertex-group centroids instead)")
+    if len(imported_armatures) > 1:
+        raise RuntimeError("multiple armatures in vendor FBX, export one rig per file before probing")
     vendor_arm = imported_armatures[0]
 
     base_bones = {b.name: b for b in base_arm.data.bones}
@@ -95,26 +89,33 @@ def main():
     def head(arm, bone):
         return arm.matrix_world @ bone.head_local
 
-    ordered = [n for n in ANCHOR_PRIORITY if n in common]
-    ordered += sorted(n for n in common if n not in ordered)
+    base_roles = probe_anchors(base_bones)
+    vendor_roles = probe_anchors(vendor_bones)
+    roles = [r for r in PROBE_ROLES if r in base_roles and r in vendor_roles]
+    anchors = [(base_roles[r], vendor_roles[r], r) for r in roles]
+    used_base = {b for b, _, _ in anchors}
+    used_vendor = {v for _, v, _ in anchors}
     comparisons = []
-    offsets = []
-    for name in ordered:
-        g = head(base_arm, base_bones[name])
-        v = head(vendor_arm, vendor_bones[name])
-        off = g - v
-        offsets.append(off)
-        comparisons.append({"bone": name, "anchor": name in ANCHOR_PRIORITY,
-                            "base_head": _v(g), "vendor_head": _v(v),
+    report["alias_matches"] = [
+        {"role": role, "base_bone": b, "vendor_bone": v}
+        for b, v, role in anchors if b != v
+    ]
+    for b, v, role in anchors + [(n, n, None) for n in sorted(common - used_base - used_vendor)]:
+        g = head(base_arm, base_bones[b])
+        u = head(vendor_arm, vendor_bones[v])
+        off = g - u
+        comparisons.append({"bone": b, "vendor_bone": v, "role": role, "anchor": role is not None,
+                            "base_head": _v(g), "vendor_head": _v(u),
                             "offset": _v(off), "distance": round(off.length, 4)})
+    offsets = [head(base_arm, base_bones[n]) - head(vendor_arm, vendor_bones[n]) for n in common]
     report["comparisons"] = comparisons
 
     if offsets:
         n = len(offsets)
         # Same per-axis median as align_to_avatar (vendor -> base).
-        median = [sorted(o[i] for o in offsets)[n // 2] for i in range(3)]
+        align_offset = [sorted(o[i] for o in offsets)[n // 2] for i in range(3)]
         lengths = sorted(o.length for o in offsets)
-        report["median_offset"] = [round(c, 4) for c in median]
+        report["median_offset"] = [round(c, 4) for c in align_offset]
         report["offset_distance_stats"] = {
             "count": n,
             "min": round(lengths[0], 4),
@@ -123,33 +124,32 @@ def main():
             "mean": round(sum(lengths) / n, 4),
         }
 
-    # Two-anchor (Hips + Head) solve: uniform scale + translation. Anchors are
-    # resolved through the pipeline's synonym lookup on each rig, so a base
-    # spelling "Head" and a vendor spelling "head" still pair up.
-    b_hips = op._resolve_bone_synonym(base_arm, op._REGION_SHOTS["hips_front"]["syn"])
-    v_hips = op._resolve_bone_synonym(vendor_arm, op._REGION_SHOTS["hips_front"]["syn"])
-    b_head = op._resolve_bone_synonym(base_arm, ("head",))
-    v_head = op._resolve_bone_synonym(vendor_arm, ("head",))
-    solve = {"anchors": {"base_hips": b_hips, "vendor_hips": v_hips,
-                         "base_head": b_head, "vendor_head": v_head}}
-    if b_hips and v_hips and b_head and v_head:
-        g_hips, v_hips_p = head(base_arm, base_bones[b_hips]), head(vendor_arm, vendor_bones[v_hips])
-        g_head, v_head_p = head(base_arm, base_bones[b_head]), head(vendor_arm, vendor_bones[v_head])
-        g_torso = (g_head - g_hips).length
-        v_torso = (v_head_p - v_hips_p).length
-        solve.update({"base_torso_length": round(g_torso, 4),
-                      "vendor_torso_length": round(v_torso, 4)})
-        if v_torso > 1e-6:
-            scale = g_torso / v_torso
-            # Translation: dst_hips - scale * src_hips
-            translate = g_hips - v_hips_p * scale
-            solve.update({"uniform_scale": round(scale, 4), "translation": _v(translate)})
-        else:
-            solve["note"] = "vendor torso length is ~0; cannot compute scale"
+    bases = {role: head(base_arm, base_bones[base_roles[role]]) for role in roles}
+    vendors = {role: head(vendor_arm, vendor_bones[vendor_roles[role]]) for role in roles}
+    method, scale, spans = probe_scale(bases, vendors)
+    solve = {"anchors": {"base_hips": base_roles.get("Hips"), "vendor_hips": vendor_roles.get("Hips"),
+                         "base_head": base_roles.get("Head"), "vendor_head": vendor_roles.get("Head")},
+             "method": method, "spans": []}
+    if scale is None:
+        solve["note"] = "need two shared, non-coincident humanoid anchors to estimate scale"
     else:
-        solve["note"] = "hips/head not resolved on both rigs"
+        if method == "hips_head":
+            _, _, bl, vl = spans[0]
+            solve.update(base_torso_length=round(bl, 4), vendor_torso_length=round(vl, 4))
+            translation = bases["Hips"] - vendors["Hips"] * scale
+        else:
+            used_roles = sorted({role for a, b, _, _ in spans for role in (a, b)})
+            offsets = [bases[role] - vendors[role] * scale for role in used_roles]
+            translation = Vector([median(o[i] for o in offsets) for i in range(3)])
+        solve.update(uniform_scale=round(scale, 4), translation=_v(translation))
+        for a, b, bl, vl in spans:
+            solve["spans"].append({
+                "roles": [a, b], "base_bones": [base_roles[a], base_roles[b]],
+                "vendor_bones": [vendor_roles[a], vendor_roles[b]],
+                "base_length": round(bl, 4), "vendor_length": round(vl, 4),
+            })
     report["two_anchor_solve"] = solve
-    report["ok"] = bool(common)
+    report["ok"] = bool(comparisons)
     return report, args.out
 
 

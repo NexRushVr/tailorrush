@@ -20,6 +20,9 @@ namespace AvatarPipeline
         public string outfit_name;
         // Absolute path of the Blender-exported outfit FBX.
         public string outfit_fbx;
+        public string outfit_sha256;
+        public string export_origin;
+        public string automatic_source_sha256;
         // Name of the avatar variant (profile outfit_naming_template). Used as
         // the imported FBX file name and, when avatar_root_name is empty, as
         // the new name of the single avatar root.
@@ -99,6 +102,7 @@ namespace AvatarPipeline
                 var args = LoadArgs();
                 Debug.Log($"{SENTINEL_PREFIX} START run for {args.outfit_name}");
 
+                OutfitImporter.AssetPathFor(args); // Validate before opening or modifying the scene.
                 var scene = OpenSceneIfNeeded(args.scene_path);
 
                 // Resolve the avatar BEFORE importing so a scene with several
@@ -221,6 +225,7 @@ namespace AvatarPipeline
             try
             {
                 var args = LoadArgs();
+                OutfitImporter.AssetPathFor(args); // Validate before opening or modifying the scene.
                 var scene = OpenSceneIfNeeded(args.scene_path);
 
                 int removed = AggressiveCleanup(scene, args);
@@ -426,12 +431,14 @@ namespace AvatarPipeline
 
         internal static void LogError(Exception e)
         {
-            Debug.LogError($"{ERROR} {e.Message}\n{e.StackTrace}");
+            LogError(e.Message);
+            Debug.LogError(e.StackTrace);
         }
 
         internal static void LogError(string message)
         {
-            Debug.LogError($"{ERROR} {message}");
+            string line = message.Replace("\r", " ").Replace("\n", " ").Trim();
+            Debug.LogError(ERROR + " " + line + " See docs/when-it-fails.md#unity-wiring");
         }
     }
 }

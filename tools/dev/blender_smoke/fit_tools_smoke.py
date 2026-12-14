@@ -210,6 +210,12 @@ def run_smoke(s, skip_render):
                                                                "--vendor-body", "SynthBody"])
     s.check("vendor baseline reports a base that seats nothing as unmeasurable",
             dig(r, "report", "unmeasurable") is True, str(dig(r, "report", "reason")))
+    r = s.tool("baseline_garment_only", "audit_vendor_baseline", g1, [
+        "--vendor-fbx", s.path("synth_top.fbx"), "--no-vendor-body", "--garments", "Top"])
+    piece = dig(r, "report", "pieces", "Top", default={})
+    s.check("garment-only report gives target gap and vendor shape fidelity",
+            piece.get("ours_median_mm") is not None and piece.get("vendor_median_mm") is None
+            and dig(piece, "shape_fidelity", "median_mm") is not None)
     cf = s.path("01d_conform.blend")
     r = s.tool("conform", "conform_body_key", g1, ["--stock-source", stock, "--garments", "Top|Wrap", "--out", cf])
     cm = dig(r, "report", "meshes", default={})
@@ -274,7 +280,8 @@ def run_smoke(s, skip_render):
             "buried %s -> %s" % (b_n, a_n))
 
     # 4b. layers: the Wrap band is authored inside the Top
-    r = s.tool("layers_before", "audit_layers", pu, ["--pair", "Wrap>Top", "--vendor-fbx", fbx])
+    r = s.tool("layers_before", "audit_layers", pu, ["--pair", "Wrap>Top",
+               "--vendor-fbx", s.path("synth_top.fbx"), "--vendor-fbx", s.path("synth_wrap.fbx")])
     lb = (dig(r, "report", "pairs", default=[{}]) or [{}])[0]
     ly = s.path("03b_layers.blend")
     r = s.tool("layer_pushout", "layer_pushout", pu, ["--inner", "Top", "--piece", "Wrap:0.0015", "--out", ly])
@@ -287,6 +294,11 @@ def run_smoke(s, skip_render):
             lp.get("end_verts", 1e9) < lp.get("start_verts", 0) and la.get("ours_pct", 1e9) < lb.get("ours_pct", 0),
             "verts %s -> %s, pct %s -> %s" % (lp.get("start_verts"), lp.get("end_verts"), lb.get("ours_pct"),
                                               la.get("ours_pct")))
+    paired = dig(lp, "paired_audit", "Top", default={})
+    s.check("layer push records the independent signed audit before and after",
+            paired.get("before_pct") == lb.get("ours_pct") and paired.get("after_pct") == la.get("ours_pct")
+            and paired.get("regressed") == (la.get("ours_pct") > lb.get("ours_pct")
+                                            or la.get("ours_worst_mm") < lb.get("ours_worst_mm")), str(paired))
     r = s.blender_run("unpush_guard", os.path.join(FIT, "unpush_covered.py"), pu,
                       NAMES + ["--before", st, "--pair", "Top=Wrap", "--out", s.path("03c_unpush_refused.blend")])
     s.check("unpush_covered refuses without --outer-always-worn", r["rc"] == 1 and bool(r["errors"]),
@@ -353,9 +365,20 @@ def run_smoke(s, skip_render):
     s.check("swing poses report motion-induced burial and edge stretch",
             isinstance(dig(poses, "swing1_x+28", "Top", "motion"), int)
             and isinstance(dig(poses, "swing1_z-15", "Top", "max_stretch"), float), str(dig(poses, "swing1_x+28", "Top")))
+    twist = s.path("twist.json")
+    with open(twist, "w", encoding="utf-8") as fp:
+        json.dump({"poses": {"twist": {"Spine": [0, 22, 0]}}}, fp)
+    r = s.tool("pose_twist", "pose_clip_audit", hz, ["--poses", twist, "--garments", "Top"])
+    turn = dig(r, "report", "achieved", "twist", "Spine", default={})
+    s.check("pose audit measures twist even when the bone tail stays still",
+            abs(turn.get("deg", 0) - 22) < 0.01 and max(map(abs, turn.get("tail_shift", [1]))) < 0.001, str(turn))
+    s.check("pose audit counts crossing triangle pairs", dig(poses, "squat", "Top", "triangle_intersections", default=0) > 0)
     bk = s.path("05_posebake.blend")
     r = s.tool("pose_bake", "pose_bake_clearance", hz, ["--bake", "squat,elbowflex:Top", "--out", bk])
-    s.check("pose bake reports its rounds", bool(dig(r, "report", "rounds")))
+    s.check("pose bake reports its rounds and the final pose verdict",
+            bool(dig(r, "report", "rounds"))
+            and isinstance(dig(r, "report", "poses", "squat", "Top", "triangle_intersections"), int)
+            and isinstance(dig(r, "report", "poses", "squat", "Top", "buried"), int))
 
     # 7. propagate the heels key onto the garment
     kd = s.path("06_keys.blend")

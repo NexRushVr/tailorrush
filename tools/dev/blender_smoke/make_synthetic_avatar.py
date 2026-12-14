@@ -245,7 +245,9 @@ def build_body(rig):
 def build_shirt(rig):
     pos = bone_positions(HUMANOID_BONES + VENDOR_EXTRA_BONES, VENDOR_OFFSET)
     bm = bmesh.new()
-    zs = frange(0.86, 1.34, 13)
+    # End the open tube below the arm cylinders. The former shoulder-height
+    # rim demonstrably pierced both arms and rightly requires manual review.
+    zs = frange(0.89, 1.29, 13)
     verts = add_tube(bm, [Vector((0, 0, z)) + VENDOR_OFFSET for z in zs],
                      [(rx + 0.012, ry + 0.012) for rx, ry in (torso_radii(z) for z in zs)],
                      (1, 0, 0), (0, 1, 0), 28, cap=False)
@@ -312,8 +314,7 @@ def main():
     glasses = build_glasses(vrig)
     _log(f"outfit: {vrig.name} ({len(vrig.data.bones)} bones), {shirt.name} "
          f"({len(shirt.data.vertices)} verts), {glasses.name} ({len(glasses.data.vertices)} verts)")
-    bpy.ops.export_scene.fbx(
-        filepath=outfit_fbx,
+    fbx_options = dict(
         use_selection=False,
         object_types={"ARMATURE", "MESH"},
         add_leaf_bones=True,
@@ -321,6 +322,19 @@ def main():
         use_armature_deform_only=False,
         mesh_smooth_type="OFF",
     )
+    bpy.ops.export_scene.fbx(filepath=outfit_fbx, **fbx_options)
+
+    # A deeply buried torso garment exceeds the automatic quality gate even
+    # after the no-add-on fit-to-body pass. Scale the authored key too.
+    for key in shirt.data.shape_keys.key_blocks:
+        for point in key.data:
+            point.co.x *= 0.2
+            point.co.y *= 0.2
+    for vertex in shirt.data.vertices:
+        vertex.co.x *= 0.2
+        vertex.co.y *= 0.2
+    shirt.data.update()
+    bpy.ops.export_scene.fbx(filepath=os.path.join(out_dir, "buried.fbx"), **fbx_options)
 
     return {
         "base_blend": base_blend.replace("\\", "/"),

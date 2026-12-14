@@ -16,7 +16,7 @@ from pathlib import Path
 from helpers import (HermeticTestCase, REPO_ROOT, make_profile, make_unity_project,
                      run_cli, write)
 
-from orchestrator import profiles
+from orchestrator import profiles, run_unity, unity_runner
 
 SCHEMA_KEYS = [
     "name", "blender_base_blend", "blender_body_mesh", "blender_armature", "blender_face_mesh",
@@ -76,6 +76,29 @@ class TestInit(_ProfileFixture):
         self.assertEqual(data["fit_preferences"], {"default_style": "default"})
         self.assertEqual(Path(data["blender_base_blend"]), self.blend)
         self.assertEqual(profiles.active_profile_name(), "ExampleBase")
+
+    def test_blender_only_init_and_legacy_roundtrip(self):
+        rc, output = run_cli(profiles._main, ["init", "ExampleBase", "--base-blend", str(self.blend)])
+        self.assertEqual(rc, 0, output)
+        p = profiles.get_active_profile()
+        self.assertIsNone(p.unity_base_project)
+        self.assertFalse(p.unity_main_scene)
+        self.assertIsNone(p.unity_projects_root)
+        self.assertEqual(profiles.validate_profile(p), [])
+        old = p.to_dict()
+        for field in ("unity_base_project", "unity_main_scene", "unity_projects_root"):
+            old.pop(field)
+        self.assertEqual(profiles.Profile.from_dict(old), p)
+
+    def test_blender_only_refused_before_unity_writes(self):
+        self.assertEqual(run_cli(profiles._main,
+                                 ["init", "ExampleBase", "--base-blend", str(self.blend)])[0], 0)
+        with self.assertRaisesRegex(profiles.ProfileError, "unity_base_project, unity_main_scene"):
+            unity_runner.target_project("ExampleOutfit")
+        install = self.patch("orchestrator.unity_runner.ensure_editor_scripts_current")
+        with self.assertRaisesRegex(profiles.ProfileError, "Unity is not configured"):
+            run_unity.run("ExampleOutfit", self.project)
+        install.assert_not_called()
 
     def test_init_custom_names_and_template(self):
         rc, out = run_cli(profiles._main, self.init_args(

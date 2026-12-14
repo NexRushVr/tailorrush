@@ -167,6 +167,10 @@ moves +X toward -Z, so the two sides need opposite signs; verify with a back vie
 
 ## Diagnose against the vendor's own fit
 
+For a package sold without a base body, run `audit_vendor_baseline.py` with
+`--no-vendor-body`. Inspect the gap to your body and the shape-fidelity
+measurements. The comparison with the vendor's body is unavailable in this mode.
+
 **Measure each piece twice: against the vendor's base body and against yours. The
 difference is the error.**
 The vendor's fit is the design reference. A decoration can sit well away from the body by

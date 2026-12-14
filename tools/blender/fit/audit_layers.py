@@ -20,7 +20,7 @@ The metric misleads in two known cases; judge those on close-up renders instead:
 
     blender --background <fit.blend> --factory-startup \
         --python tools/blender/fit/audit_layers.py -- --pair "Corset>Blouse" --pair "Shorts>Leggings" \
-        [--vendor-fbx VendorA_ExampleOutfit.fbx] [--strip-token "by VendorA"]
+        [--vendor-fbx VendorA_Top.fbx --vendor-fbx VendorB_Skirt.fbx] [--strip-token "by VendorA"]
 """
 import os
 import sys
@@ -36,7 +36,8 @@ def build_parser():
     p = C.make_parser(TOOL, __doc__)
     p.add_argument("--pair", action="append", default=[], required=True, metavar='"Outer>Inner[,Inner2]"',
                    help="outer garment and the inner garment(s) it is layered over (repeatable)")
-    p.add_argument("--vendor-fbx", help="the vendor FBX: measure the vendor's own overlap with the same probe")
+    p.add_argument("--vendor-fbx", action="append", default=[], metavar="FILE",
+                   help="measure vendor overlap in the original FBX placement (repeatable, one file per package)")
     p.add_argument("--strip-token", action="append", default=[], metavar="TEXT",
                    help="text removed before the fallback name match to vendor meshes")
     C.add_name_args(p)
@@ -71,20 +72,29 @@ def main():
             if i.strip():
                 pairs.append((o, C.get_object(i.strip(), "MESH", "inner garment")))
     C.ensure_object_mode()
-    arm = C.find_object(args.armature, "ARMATURE")
+    arm = C.get_armature(args)
     with C.RestPose(arm):
         ours = {(o.name, i.name): overlap(o, i) for o, i in pairs}
+        crossings = {(o.name, i.name): C.triangle_crossings(C.collision_surface([o]), C.collision_surface([i]))
+                     for o, i in pairs}
     vend = {}
     if args.vendor_fbx:
-        objs = C.import_fbx_objects(args.vendor_fbx)
-        vmeshes = [x for x in objs if x.type == "MESH"]
-        mine = sorted({o for p in pairs for o in p}, key=lambda x: x.name)
-        match = {o.name: v for o, v in C.pair_meshes(mine, vmeshes, args.strip_token)}
-        for o, i in pairs:
-            vo, vi = match.get(o.name), match.get(i.name)
-            if vo is not None and vi is not None:
-                vend[(o.name, i.name)] = overlap(vo, vi)
-        C.remove_objects(objs)
+        objs = []
+        try:
+            for fbx in args.vendor_fbx:
+                objs.extend(C.import_fbx_objects(fbx))
+            vmeshes = [x for x in objs if x.type == "MESH"]
+            mine = sorted({o for p in pairs for o in p}, key=lambda x: x.name)
+            match = {o.name: v for o, v in C.pair_meshes(mine, vmeshes, args.strip_token)}
+            unmatched = sorted(o.name for o in mine if o.name not in match)
+            if unmatched:
+                print("%s WARN: no unique vendor mesh match for %s" % (C.PREFIX, ", ".join(unmatched)), flush=True)
+            for o, i in pairs:
+                vo, vi = match.get(o.name), match.get(i.name)
+                if vo is not None and vi is not None:
+                    vend[(o.name, i.name)] = overlap(vo, vi)
+        finally:
+            C.remove_objects(objs)
     rows, flagged = [], 0
     print("@@@ LAYERS (outer verts inside the inner surface)")
     print("%-50s %16s %16s" % ("outer > inner", "vendor %/worst", "ours %/worst"))
@@ -92,13 +102,15 @@ def main():
         vp, vw = vend.get(key, (None, None))
         worse = vp is not None and pct > max(2.0 * vp, vp + 0.5)
         flagged += worse
-        rows.append({"outer": key[0], "inner": key[1], "ours_pct": pct, "ours_worst_mm": worst,
+        rows.append({"triangle_intersections": crossings[key], "outer": key[0], "inner": key[1], "ours_pct": pct, "ours_worst_mm": worst,
                      "vendor_pct": vp, "vendor_worst_mm": vw, "worse_than_vendor": worse})
         print("%-50s %8s%% %6smm %7.2f%% %6.1fmm%s" % (
             (key[0] + " > " + key[1])[:50], "-" if vp is None else "%.2f" % vp, "-" if vw is None else "%.1f" % vw,
             pct, worst, "  <-- WORSE THAN VENDOR" if worse else ""))
+    sources = [os.path.basename(path) for path in args.vendor_fbx]
     C.finish(TOOL, {"pairs": rows, "worse_than_vendor": flagged,
-                    "vendor_fbx": os.path.basename(args.vendor_fbx) if args.vendor_fbx else None}, args)
+                    "vendor_fbx": sources[0] if len(sources) == 1 else None,
+                    "vendor_fbxs": sources}, args)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,8 @@ for _m in list(sys.modules):
 import outfit_pipeline as op  # noqa: E402
 
 DONE_PREFIX = "[AVATAR_PIPELINE] DONE "
-ERROR_PREFIX = "[AVATAR_PIPELINE] ERROR: "
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import fit_help
 
 
 def _log(m):
@@ -180,6 +181,8 @@ def run_checkpoint(outfit_name, fbx, base_blend, checkpoint_blend, style="auto",
         style = op.detect_style_from_name(outfit_name)
 
     op.check_base_outputs(base_blend, checkpoint_fbx)
+    op.fresh_outputs([base_blend, fbx], [checkpoint_blend, checkpoint_fbx, str(checkpoint_blend) + "1",
+                                        Path(checkpoint_blend).parent / "previews" / (outfit_name + "_checkpoint")])
     op.open_base(base_blend, checkpoint_blend)
     for label, name, kind in (("body mesh", body_mesh, "MESH"),
                               ("armature", armature_name, "ARMATURE")):
@@ -193,7 +196,7 @@ def run_checkpoint(outfit_name, fbx, base_blend, checkpoint_blend, style="auto",
         fbx, body_mesh=body_mesh, armature_name=armature_name)
     if not meshes:
         raise RuntimeError("FBX imported no mesh objects")
-    src_arm = imported_armatures[0] if imported_armatures else None
+    src_arm = op.source_rig_for_alignment(imported_armatures)
 
     # Position only (no shape fitting).
     align = op.align_to_avatar(meshes, src_arm, armature_name)
@@ -216,6 +219,9 @@ def run_checkpoint(outfit_name, fbx, base_blend, checkpoint_blend, style="auto",
     bpy.ops.wm.save_as_mainfile(filepath=checkpoint_blend)
 
     if checkpoint_fbx:
+        warning = "UNVERIFIED checkpoint FBX. Run export_fbx.py --verify-existing before Unity."
+        warnings.append(warning)
+        _log(warning)
         op.export_for_vrchat(checkpoint_fbx, meshes, armature_name, body_mesh)
 
     preview_dir = str(Path(checkpoint_blend).parent / "previews" / f"{outfit_name}_checkpoint")
@@ -258,15 +264,10 @@ def run_checkpoint(outfit_name, fbx, base_blend, checkpoint_blend, style="auto",
     }
 
 
-def _one_line(exc):
-    text = " | ".join(part.strip() for part in str(exc).splitlines() if part.strip())
-    return text or type(exc).__name__
-
-
 def _main():
-    import argparse
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    ap = argparse.ArgumentParser(prog="checkpoint_pipeline")
+    ap = fit_help.HelpArgumentParser(prog="checkpoint_pipeline")
+    ap.tool = "checkpoint_pipeline"
     ap.add_argument("--outfit-name", required=True)
     ap.add_argument("--fbx", required=True)
     ap.add_argument("--base-blend", required=True)
@@ -283,6 +284,9 @@ def _main():
     ap.add_argument("--face-mesh", default=op.DEFAULT_FACE_MESH)
     ap.add_argument("--no-orient-rotation", action="store_true",
                     help="Skip the -90X 'Y-up' flip heuristic (winged/floaty outfits)")
+    ap.add_argument("--no-previews", action="store_true", help="Skip rendering for the automatic variant")
+    ap.add_argument("--allow-burial", metavar="NAME=REASON", action="append", default=[],
+                    help="record a reviewed burial exception for the automatic variant")
     a = ap.parse_args(argv)
     if not a.checkpoint_only and not (a.automated_blend and a.automated_fbx):
         ap.error("--automated-blend and --automated-fbx are required unless --checkpoint-only")
@@ -292,6 +296,8 @@ def _main():
     try:
         if not a.checkpoint_only:
             op.check_base_outputs(a.base_blend, a.automated_blend, a.automated_fbx)
+        op.fresh_outputs([a.base_blend, a.fbx], [a.checkpoint_blend, a.checkpoint_fbx,
+                                                a.automated_blend, a.automated_fbx])
         # Pass A: checkpoint (non-destructive merge)
         cp = run_checkpoint(a.outfit_name, a.fbx, a.base_blend, a.checkpoint_blend, a.style,
                             checkpoint_fbx=a.checkpoint_fbx,
@@ -307,7 +313,8 @@ def _main():
             # pass A.
             auto = op.run_pipeline(a.outfit_name, a.fbx, a.base_blend,
                                    a.automated_blend, a.automated_fbx, a.style,
-                                   orient_rotation=not a.no_orient_rotation, **names)
+                                   orient_rotation=not a.no_orient_rotation, previews=not a.no_previews,
+                                   allow_burial=a.allow_burial, **names)
             result["automated"] = {
                 "blend": a.automated_blend, "fbx": a.automated_fbx,
                 "meshes": auto.get("imported_meshes", []),
@@ -318,8 +325,11 @@ def _main():
             }
             _log("automated saved -> " + a.automated_blend)
     except Exception as e:
-        print(ERROR_PREFIX + _one_line(e), flush=True)
-        traceback.print_exc()
+        fit_help.emit_error("checkpoint_pipeline", e, outfit=a.outfit_name,
+                            source=Path(a.automated_blend or a.checkpoint_blend).stem,
+                            report=getattr(e, "audit", None), blender=bpy.app.version_string)
+        if not hasattr(e, "anchor"):
+            traceback.print_exc()
         sys.exit(2)
     print(DONE_PREFIX + json.dumps(result, default=str), flush=True)
 

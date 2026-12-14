@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as C  # noqa: E402
+from audit_layers import overlap  # noqa: E402
 
 import bpy  # noqa: E402
 from mathutils.bvhtree import BVHTree  # noqa: E402
@@ -67,6 +68,15 @@ def inner_bvh(inner, heels_key, heels):
     return BVHTree.FromPolygons(verts, tris), tris, verts, nrm
 
 
+def paired_audit(outer, inner, arm, heels_key, use_heels):
+    with C.RestPose(arm):
+        saved = C.set_shape_key([outer] + inner, heels_key, float(use_heels)) if heels_key else []
+        try:
+            return {obj.name: overlap(outer, obj) for obj in inner}
+        finally:
+            C.restore_values(saved)
+
+
 def main():
     args = C.parse_args(build_parser())
     out = C.check_output(args)
@@ -85,6 +95,7 @@ def main():
         o = C.get_object(name, "MESH", "outer garment (--piece)")
         if o in inner:
             raise C.PipelineError("'%s' is both an inner and an outer piece" % name)
+        before = paired_audit(o, inner, arm, args.heels_key, use_heels)
         tree, itris, iverts, inrm = heeled if use_heels else rest
         me = o.data
         mw = o.matrix_world
@@ -125,8 +136,22 @@ def main():
             local = [inv3 @ (normals[i] * deltas[i]) if (deltas[i] > 1e-6 and normals[i] is not None) else None
                      for i in range(n)]
             C.write_mesh_positions(o, local)
+        after = paired_audit(o, inner, arm, args.heels_key, use_heels)
+        audit = {}
+        for inner_name, (before_pct, before_mm) in before.items():
+            after_pct, after_mm = after[inner_name]
+            regressed = after_pct > before_pct or after_mm < before_mm
+            audit[inner_name] = {"before_pct": before_pct, "before_worst_mm": before_mm,
+                                 "after_pct": after_pct, "after_worst_mm": after_mm,
+                                 "regressed": regressed}
+            if regressed:
+                print("%s WARN: signed layer audit regressed for %s > %s "
+                      "(%.2f%% / %.1f mm to %.2f%% / %.1f mm). "
+                      "Review the output as a trial or return to the input blend." %
+                      (C.PREFIX, name, inner_name, before_pct, before_mm, after_pct, after_mm), flush=True)
         report[name] = {"start_verts": first[0], "start_deepest_mm": first[1],
-                        "end_verts": last[0], "end_deepest_mm": last[1], "clearance_m": clear}
+                        "end_verts": last[0], "end_deepest_mm": last[1], "clearance_m": clear,
+                        "paired_audit": audit, "regressed": any(row["regressed"] for row in audit.values())}
         print("  %-30s start %d (deepest %.1f mm) -> end %d (deepest %.1f mm)" % (
             name[:30], first[0], first[1], last[0], last[1]))
     C.save_blend(out)

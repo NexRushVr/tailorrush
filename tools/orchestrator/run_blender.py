@@ -22,12 +22,13 @@ CLI::
 """
 from __future__ import annotations
 
-import argparse
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+from fit_help import HelpArgumentParser, emit_error
 
 from . import blender_launch
 from . import paths
@@ -61,6 +62,8 @@ def build_command(
     *,
     style: str = "auto",
     orient_rotation: bool = True,
+    previews: bool = True,
+    allow_burial: tuple[str, ...] = (),
     profile: "profiles.Profile | None" = None,
     blender_exe: Path | None = None,
 ) -> list[str]:
@@ -86,6 +89,10 @@ def build_command(
     ]
     if not orient_rotation:
         cmd.append("--no-orient-rotation")
+    if not previews:
+        cmd.append("--no-previews")
+    for entry in allow_burial:
+        cmd.extend(("--allow-burial", entry))
     return cmd
 
 
@@ -95,6 +102,8 @@ def run(
     *,
     style: str = "auto",
     orient_rotation: bool = True,
+    previews: bool = True,
+    allow_burial: tuple[str, ...] = (),
     on_line: Callable[[str], None] | None = None,
     profile: "profiles.Profile | None" = None,
 ) -> BlenderRunResult:
@@ -104,6 +113,18 @@ def run(
     it - wire it to your log streamer (file, print, etc).
     """
     profile = profile or profiles.get_active_profile()
+    from fit_provenance import fit_attempt
+
+    dest = paths.blender_out_fbx(outfit_name, profile)
+    with fit_attempt(dest, source=outfit_fbx, profile=profile, launcher=True) as attempt:
+        result = _launch_fit(outfit_name, outfit_fbx, style, orient_rotation, previews,
+                             allow_burial, on_line, profile, attempt["token"])
+        attempt["verified"] = result.ok
+        return result
+
+
+def _launch_fit(outfit_name, outfit_fbx, style, orient_rotation, previews, allow_burial,
+                on_line, profile, token):
     blender_exe = blender_launch.resolve_blender_exe_checked(profile)
 
     base_blend = profile.blender_base_blend
@@ -120,6 +141,8 @@ def run(
 
     out_blend = paths.blender_out_blend(outfit_name, profile)
     out_fbx = paths.blender_out_fbx(outfit_name, profile)
+    from fit_provenance import fresh_outputs
+    fresh_outputs([fbx, base_blend], [out_blend, out_fbx])
     out_blend.parent.mkdir(parents=True, exist_ok=True)
 
     # The Blender script reads mesh-classification keywords from
@@ -127,7 +150,9 @@ def run(
     vendor_lib.ensure_defaults_file()
 
     cmd = build_command(outfit_name, fbx, style=style, orient_rotation=orient_rotation,
-                        profile=profile, blender_exe=blender_exe)
+                        previews=previews, allow_burial=allow_burial, profile=profile, blender_exe=blender_exe)
+    start = cmd.index("--") + 1
+    cmd[start:start] = ["--launch-token", token]
     if on_line:
         on_line(f"$ {blender_launch.quote_for_log(cmd)}")
 
@@ -137,9 +162,10 @@ def run(
 
     error = launched.error
     ok = (launched.returncode == 0 and error is None
-          and launched.pipeline_result is not None)
+          and (launched.pipeline_result or {}).get("export_verified") is True and out_fbx.is_file())
     if not ok and not error:
-        error = f"Blender exited {launched.returncode} without DONE sentinel"
+        error = f"Blender exited {launched.returncode} without a verified FBX and matching DONE sentinel"
+        emit_error("run_blender", error, outfit=outfit_name, source=out_blend.stem)
 
     return BlenderRunResult(
         ok=ok,
@@ -158,18 +184,28 @@ def run(
 # ---------------------------------------------------------------------------
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(prog="run.py run_blender",
-                                     description="Fit + export one outfit with headless Blender.")
+    parser = HelpArgumentParser(prog="run.py run_blender",
+                                description="Fit + export one outfit with headless Blender.")
+    parser.tool = "run_blender"
     parser.add_argument("outfit_name")
     parser.add_argument("fbx", help="Outfit FBX path")
     parser.add_argument("--style", default="auto",
                         help="auto | default | preserve_shape | tight | loose")
     parser.add_argument("--no-orient-rotation", dest="orient_rotation", action="store_false",
                         help="Skip the Y-up rotation heuristic for winged or floaty outfits.")
+    parser.add_argument("--no-previews", dest="previews", action="store_false",
+                        help="Skip all fit preview rendering.")
+    parser.add_argument("--allow-burial", metavar="NAME=REASON", action="append", default=[],
+                        help="record a reviewed per-garment burial exception")
     args = parser.parse_args()
 
-    result = run(args.outfit_name, Path(args.fbx), style=args.style,
-                 orient_rotation=args.orient_rotation, on_line=print)
+    try:
+        result = run(args.outfit_name, Path(args.fbx), style=args.style,
+                     orient_rotation=args.orient_rotation, previews=args.previews,
+                     allow_burial=tuple(args.allow_burial), on_line=print)
+    except (OSError, ValueError, RuntimeError) as exc:
+        emit_error("run_blender", exc, outfit=args.outfit_name)
+        return 1
     print()
     print("=" * 60)
     print(f"ok            = {result.ok}")

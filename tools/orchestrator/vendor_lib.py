@@ -175,6 +175,13 @@ def _ensure_storage() -> Path:
     return d
 
 
+def _warn_vendor_permissions(exc: OSError) -> None:
+    print(f"[vendor_lib] cannot create {vendors_dir()} ({exc}); using bundled defaults. "
+          "Check the account's folder permissions and sandbox access, or set "
+          "AVATAR_PIPELINE_HOME to a writable folder. AVATAR_PIPELINE_LIBRARY "
+          "controls where prep stores outfit files.")
+
+
 def ensure_defaults_file() -> Path | None:
     """Seed ``<home>/vendors/_defaults.json`` if missing; never raises.
 
@@ -187,7 +194,7 @@ def ensure_defaults_file() -> Path | None:
     try:
         return _ensure_storage()
     except OSError as e:
-        print(f"[vendor_lib] cannot create {vendors_dir()} ({e})")
+        _warn_vendor_permissions(e)
         return None
 
 
@@ -200,7 +207,7 @@ def load_all() -> dict[str, Vendor]:
     try:
         d = _ensure_storage()
     except OSError as e:
-        print(f"[vendor_lib] cannot create {vendors_dir()} ({e}); using bundled defaults")
+        _warn_vendor_permissions(e)
         return {DEFAULTS_NAME: _bundled_defaults_vendor()}
     out: dict[str, Vendor] = {}
     for path in sorted(d.glob("*.json")):

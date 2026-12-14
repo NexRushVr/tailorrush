@@ -45,7 +45,8 @@ def runnable_modules() -> list[tuple[str, str]]:
         except SyntaxError:
             doc = "(does not parse)"
         summary = doc.strip().splitlines()[0] if doc.strip() else ""
-        out.append((py.stem, summary))
+        cli_name = "help-prompt" if py.stem == "help_prompt" else py.stem
+        out.append((cli_name, summary))
     return out
 
 
@@ -90,7 +91,8 @@ def main(argv: list[str]) -> int:
     sys.argv = [f"run.py {module}", *argv[1:]]
     # run_module executes the module as __main__; its own sys.exit(...) sets
     # the process exit code.
-    runpy.run_module(f"{PACKAGE}.{module}", run_name="__main__", alter_sys=True)
+    python_module = module.replace("-", "_")
+    runpy.run_module(f"{PACKAGE}.{python_module}", run_name="__main__", alter_sys=True)
     return 0
 
 

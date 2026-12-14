@@ -52,8 +52,6 @@ def build_payload(outfit_name: str, fbx_path: Path | str, *, style: str = "auto"
     out_fbx = paths.blender_out_fbx(outfit_name, profile).as_posix()
     fbx_in = Path(fbx_path).as_posix()
     done = blender_launch.DONE_PREFIX
-    error = blender_launch.ERROR_PREFIX
-
     return f'''
 import sys, json, traceback
 
@@ -81,9 +79,12 @@ try:
     )
     print({done!r} + json.dumps(result, default=str))
 except Exception as e:
-    # Operator failures carry multi-line messages; keep the sentinel on one line.
-    _msg = " | ".join(p.strip() for p in str(e).splitlines() if p.strip()) or type(e).__name__
-    print({error!r} + " " + _msg)
+    from pathlib import Path
+    import bpy
+    sys.path.insert(0, str(Path(_SCRIPTS_DIR).parent))
+    from fit_help import emit_error
+    emit_error("run_blender", e, outfit={outfit_name!r}, source=Path({out_blend!r}).stem,
+               report=getattr(e, "audit", None), blender=bpy.app.version_string)
     traceback.print_exc()
     raise
 '''.strip()

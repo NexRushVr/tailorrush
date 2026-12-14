@@ -101,6 +101,11 @@ one root and leave broken variants undetected. Use the same check across project
 
 ## Strain screens
 
+Read the crossing triangle count alongside vertex burial. A triangle can
+cross the body even if all its vertices clear the burial test. After a pose
+bake, check the final geometry in every pose and review the stretch numbers and
+renders before keeping the candidate.
+
 **Measure deformation as edge-length and triangle-area ratios per region, never by bounding box.**
 Rotating a rigid panel changes its bounding-box width without stretching anything; a 20 mm edge
 that becomes 50 mm is 2.5x stretch whichever way it faces. Compare the same edges and triangles

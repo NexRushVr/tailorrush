@@ -26,10 +26,20 @@ import os
 import re
 import sys
 import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _cpu_preview import preview
+import fit_help
+from fit_provenance import fresh_outputs
+
+from _humanoid import HUMANOID_CANDIDATES, humanoid_candidates
 
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import intersect_ray_tri
 
 PREFIX = "[AVATAR_PIPELINE]"
 # graft_outfit.py records the bones it added on the armature object (JSON list), so
@@ -59,11 +69,13 @@ class PipelineError(Exception):
 
 # ---- console contract ---------------------------------------------------------
 
-def emit_error(msg):
-    print("%s ERROR: %s" % (PREFIX, msg), flush=True)
+_source_blend = ""
+_last_report = None
 
 
 def emit_report(report):
+    global _last_report
+    _last_report = report
     print("%s REPORT %s" % (PREFIX, json.dumps(report)), flush=True)
 
 
@@ -71,7 +83,7 @@ def write_json(path, data):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "x", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
     return path
 
@@ -83,21 +95,24 @@ def finish(tool, report, args=None, out=None, files=None):
     if path:
         files.append(write_json(os.path.abspath(path), report))
     emit_report(report)
+    fit_help.record(tool, source=_source_blend, report=report, blender=bpy.app.version_string)
     print("%s DONE %s" % (PREFIX, json.dumps({"tool": tool, "out": out, "files": files})), flush=True)
 
 
 def run(tool, main):
     """Run a tool's main(); any failure becomes the ERROR sentinel and exit code 1."""
+    global _last_report, _source_blend
+    _last_report = None
+    _source_blend = Path(bpy.data.filepath).stem
     try:
         main()
     except SystemExit:
         raise
-    except PipelineError as exc:
-        emit_error("%s: %s" % (tool, exc))
-        sys.exit(1)
     except Exception as exc:  # noqa: BLE001 - every crash must reach the sentinel
-        traceback.print_exc()
-        emit_error("%s: %s: %s" % (tool, type(exc).__name__, exc))
+        if not isinstance(exc, PipelineError) and not hasattr(exc, "anchor"):
+            traceback.print_exc()
+        fit_help.emit_error(tool, exc, source=_source_blend,
+                            report=_last_report, blender=bpy.app.version_string)
         sys.exit(1)
 
 
@@ -106,7 +121,8 @@ def run(tool, main):
 class ArgParser(argparse.ArgumentParser):
     def error(self, message):
         self.print_usage(sys.stderr)
-        emit_error("%s: %s" % (self.prog, message))
+        fit_help.emit_error(Path(self.prog).stem, f"{self.prog}: {message}",
+                            source=_source_blend, blender=bpy.app.version_string)
         sys.exit(2)
 
 
@@ -120,7 +136,18 @@ def make_parser(tool, description, epilog=None):
 
 
 def parse_args(parser):
-    return parser.parse_args(script_argv())
+    args = parser.parse_args(script_argv())
+    out = getattr(args, "out", None)
+    sidecar = out + ".graft.json" if out and parser.prog == "graft_outfit.py" else None
+    outputs = [out, getattr(args, "report", None), sidecar]
+    if getattr(args, "save", False) and parser.prog == "graft_outfit.py":
+        outputs.append(bpy.data.filepath + ".graft.json")
+    # Existing inputs (including hard links) are protected by exclusive creation.
+    for folder in (getattr(args, "render_dir", None), getattr(args, "out_dir", None)):
+        if folder and os.path.lexists(folder) and (not Path(folder).is_dir() or any(Path(folder).iterdir())):
+            raise PipelineError("use a fresh render directory")
+    fresh_outputs([bpy.data.filepath], outputs)
+    return args
 
 
 def add_name_args(parser):
@@ -227,7 +254,20 @@ def save_blend(path):
     if d:
         os.makedirs(d, exist_ok=True)
     ensure_object_mode()
-    bpy.ops.wm.save_as_mainfile(filepath=path)
+    if bpy.data.filepath and Path(bpy.data.filepath).resolve() == Path(path).resolve():
+        # Only the explicit --save route reaches the current file.
+        result = bpy.ops.wm.save_mainfile()
+        if "FINISHED" not in result:
+            raise PipelineError("Blender did not finish saving the checkpoint")
+    else:
+        from fit_provenance import promote
+        import uuid
+        dest = Path(path)
+        temp = dest.with_name("." + uuid.uuid4().hex + ".blend")
+        result = bpy.ops.wm.save_as_mainfile(filepath=str(temp), copy=True)
+        if "FINISHED" not in result or not temp.is_file() or not temp.stat().st_size:
+            raise PipelineError("Blender did not finish saving the checkpoint")
+        promote(temp, dest)
     return path
 
 
@@ -268,6 +308,24 @@ def get_object(name, kind, what):
     if kind and o.type != kind:
         raise PipelineError("%s '%s' is a %s, not a %s; %s" % (what, name, o.type, kind, _candidates_msg(kind)))
     return o
+
+
+def add_collision_args(parser):
+    parser.add_argument("--collision-mesh", action="append", default=[], metavar="NAME",
+                        help="additional collision surface (repeatable)")
+
+
+def collision_objects(args):
+    items = [get_body(args), get_face(args)]
+    items.extend(get_object(n, "MESH", "--collision-mesh") for n in args.collision_mesh)
+    return list(dict.fromkeys(o for o in items if o is not None))
+
+
+def collision_surface(objects):
+    tree, verts, _, tris = surface(objects)
+    if not tris:
+        raise PipelineError("the evaluated collision surface has no triangles")
+    return tree, verts, tris
 
 
 def get_body(args):
@@ -400,10 +458,11 @@ def garment_chain_bones(arm, base_bones_arg=None):
 
 def world_geometry(obj):
     """(verts, vertex normals, triangles) of the evaluated mesh in world space."""
-    me = evaluated_mesh_copy(obj)
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    me = bpy.data.meshes.new_from_object(evaluated)
     try:
         me.calc_loop_triangles()
-        mw = obj.matrix_world
+        mw = evaluated.matrix_world
         m3 = mw.to_3x3()
         verts = [mw @ v.co for v in me.vertices]
         nrm = [(m3 @ v.normal).normalized() for v in me.vertices]
@@ -425,6 +484,30 @@ def surface(objs):
         nrm += n
         tris += [tuple(i + off for i in tri) for tri in t]
     return BVHTree.FromPolygons(verts, tris), verts, nrm, tris
+
+
+def triangle_crossings(one, other):
+    """Count triangle pairs that cross; exclude coplanar and endpoint-only contact."""
+    def edge_crosses(first, second):
+        for i, start in enumerate(first):
+            edge = first[(i + 1) % 3] - start
+            length_sq = edge.length_squared
+            if length_sq < 1e-14:
+                continue
+            hit = intersect_ray_tri(*second, edge, start, True)
+            if hit is not None and 1e-6 < (hit - start).dot(edge) / length_sq < 1 - 1e-6:
+                return True
+        return False
+
+    tree_a, verts_a, tris_a = one
+    tree_b, verts_b, tris_b = other
+    count = 0
+    for i, j in tree_a.overlap(tree_b):
+        a = [verts_a[k] for k in tris_a[i]]
+        b = [verts_b[k] for k in tris_b[j]]
+        if edge_crosses(a, b) or edge_crosses(b, a):
+            count += 1
+    return count
 
 
 def signed_offset(bvh, verts, nrm, tris, p, radius=1.0):
@@ -560,12 +643,19 @@ def pair_meshes(ours, theirs, strip_tokens=()):
     """[(our_obj, their_obj)] paired by exact normalised name, else by a canonical name
     (lowercase alphanumerics, minus strip_tokens) ONLY when it is unique on both sides:
     a loose fallback on a multi-piece set would pair the wrong meshes silently."""
-    by_name = {norm_name(o.name): o for o in theirs}
+    by_name = {}
+    our_names = {}
+    for o in theirs:
+        by_name.setdefault(norm_name(o.name), []).append(o)
+    for o in ours:
+        our_names.setdefault(norm_name(o.name), []).append(o)
     pairs, used = [], set()
     rest = []
     for o in ours:
-        t = by_name.get(norm_name(o.name))
-        if t is not None and t.name not in used:
+        key = norm_name(o.name)
+        hits = by_name.get(key, [])
+        if len(hits) == 1 and len(our_names[key]) == 1:
+            t = hits[0]
             pairs.append((o, t))
             used.add(t.name)
         else:
@@ -635,47 +725,6 @@ def name_matches(name, compiled):
         if n and any(toks[i:i + n] == pat for i in range(len(toks) - n + 1)):
             return True
     return False
-
-
-# Humanoid role -> candidate bone names (first match wins, case-insensitive).
-# Roles follow Unity's HumanBodyBones names. Override any of them with
-# --bone-map '{"LeftUpperLeg": "MyThigh_L"}'.
-HUMANOID_CANDIDATES = {
-    "Hips": ["Hips", "Pelvis", "J_Bip_C_Hips", "mixamorig:Hips"],
-    "Spine": ["Spine", "J_Bip_C_Spine", "mixamorig:Spine"],
-    "Chest": ["Chest", "Spine1", "Spine.001", "J_Bip_C_Chest", "mixamorig:Spine1"],
-    "UpperChest": ["UpperChest", "Upper Chest", "Spine2", "Spine.002", "J_Bip_C_UpperChest", "mixamorig:Spine2"],
-    "Neck": ["Neck", "J_Bip_C_Neck", "mixamorig:Neck"],
-    "Head": ["Head", "J_Bip_C_Head", "mixamorig:Head"],
-}
-_SIDED_CANDIDATES = {
-    "Shoulder": ["Shoulder_{S}", "Shoulder.{S}", "{Side}Shoulder", "{Side} shoulder", "Clavicle_{S}",
-                 "J_Bip_{S}_Shoulder", "mixamorig:{Side}Shoulder"],
-    "UpperArm": ["Arm_{S}", "UpperArm_{S}", "UpperArm.{S}", "Upper_Arm_{S}", "upper_arm.{S}", "{Side}UpperArm",
-                 "{Side} arm", "J_Bip_{S}_UpperArm", "mixamorig:{Side}Arm", "{Side}Arm"],
-    "LowerArm": ["Elbow_{S}", "LowerArm_{S}", "LowerArm.{S}", "Lower_Arm_{S}", "ForeArm_{S}", "forearm.{S}",
-                 "{Side}LowerArm", "{Side} elbow", "J_Bip_{S}_LowerArm", "mixamorig:{Side}ForeArm", "{Side}ForeArm"],
-    "Hand": ["Wrist_{S}", "Hand_{S}", "Hand.{S}", "{Side}Hand", "{Side} wrist", "J_Bip_{S}_Hand",
-             "mixamorig:{Side}Hand"],
-    "UpperLeg": ["Leg_{S}", "UpperLeg_{S}", "UpperLeg.{S}", "Upper_Leg_{S}", "Thigh_{S}", "thigh.{S}",
-                 "{Side}UpperLeg", "{Side} leg", "J_Bip_{S}_UpperLeg", "mixamorig:{Side}UpLeg", "{Side}UpLeg"],
-    "LowerLeg": ["Knee_{S}", "LowerLeg_{S}", "LowerLeg.{S}", "Lower_Leg_{S}", "Shin_{S}", "shin.{S}", "Calf_{S}",
-                 "{Side}LowerLeg", "{Side} knee", "J_Bip_{S}_LowerLeg", "mixamorig:{Side}Leg", "{Side}Leg"],
-    "Foot": ["Foot_{S}", "Ankle_{S}", "Foot.{S}", "{Side}Foot", "{Side} ankle", "J_Bip_{S}_Foot",
-             "mixamorig:{Side}Foot"],
-    "Toes": ["Toe_{S}", "Toes_{S}", "Toe.{S}", "{Side}Toes", "{Side} toe", "{Side}ToeBase", "J_Bip_{S}_ToeBase",
-             "mixamorig:{Side}ToeBase"],
-}
-
-
-def humanoid_candidates(role):
-    if role in HUMANOID_CANDIDATES:
-        return HUMANOID_CANDIDATES[role]
-    for side, s in (("Left", "L"), ("Right", "R")):
-        rest = role[len(side):]
-        if role.startswith(side) and rest in _SIDED_CANDIDATES:
-            return [t.format(Side=side, S=s) for t in _SIDED_CANDIDATES[rest]]
-    return []
 
 
 def resolve_bone(arm, role, bone_map=None):
@@ -782,17 +831,19 @@ class PoseState:
         bpy.context.view_layer.update()
 
     def achieved(self, spec):
-        """{bone: {"deg": angle between rest and posed direction, "tail_shift": world
-        [x, y, z] of the tail}} for the posed bones: check a pose really went where its
-        label says (an inward split or an 88-degree "90" invalidates a test)."""
+        """Measure rest-to-posed rotation relative to the parent and world tail travel."""
         out = {}
         mw = self.arm.matrix_world
         for bn in spec:
             pb = self.arm.pose.bones[bn]
-            rest_h, rest_t = mw @ pb.bone.head_local, mw @ pb.bone.tail_local
-            pose_h, pose_t = mw @ pb.head, mw @ pb.tail
-            a, b = (rest_t - rest_h), (pose_t - pose_h)
-            ang = math.degrees(a.angle(b)) if a.length > 1e-9 and b.length > 1e-9 else 0.0
+            rest_t, pose_t = mw @ pb.bone.tail_local, mw @ pb.tail
+            rest, posed = pb.bone.matrix_local, pb.matrix
+            if pb.parent:
+                rest = pb.parent.bone.matrix_local.inverted_safe() @ rest
+                posed = pb.parent.matrix.inverted_safe() @ posed
+            delta = rest.to_quaternion().rotation_difference(posed.to_quaternion())
+            angle = math.degrees(delta.angle)
+            ang = min(angle, 360.0 - angle)
             out[bn] = {"deg": round(ang, 2), "tail_shift": [round(c, 4) for c in (pose_t - rest_t)]}
         return out
 

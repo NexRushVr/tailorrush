@@ -39,7 +39,7 @@ def load(path):
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise C.PipelineError("FBX not found: %s" % path)
-    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.read_homefile(use_factory_startup=True, load_ui=False, use_empty=True)
     if "FINISHED" not in bpy.ops.import_scene.fbx(filepath=path):
         raise C.PipelineError("FBX import did not finish: %s" % path)
     arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]

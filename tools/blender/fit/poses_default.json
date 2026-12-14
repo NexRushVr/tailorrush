@@ -3,6 +3,12 @@
   "tuning": "Local-space angles depend on each rig's bone rolls, so the same numbers can bend a limb the wrong way on another base. Run pose_clip_audit.py with --render-dir, look at the renders and the report's 'achieved' angles, then copy this file and flip the sign or move the angle to another axis until the squat folds the legs forward and the elbows fold the forearm toward the shoulder. elbowflex and elbowflex2 exist because the correct elbow axis differs between rigs; drop the one that bends backwards. The side_leg poses use world axes and need no tuning; they lift each leg sideways on its own, which exposes bands weighted to the opposite leg and inner-leg panels pulled by thigh weights.",
   "bone_map": {},
   "poses": {
+    "sit": {
+      "LeftUpperLeg": {"axis": [1, 0, 0], "deg": -90},
+      "RightUpperLeg": {"axis": [1, 0, 0], "deg": -90},
+      "LeftLowerLeg": {"axis": [1, 0, 0], "deg": 90},
+      "RightLowerLeg": {"axis": [1, 0, 0], "deg": 90}
+    },
     "squat": {
       "LeftUpperLeg": [-100, 0, 0],
       "RightUpperLeg": [-100, 0, 0],

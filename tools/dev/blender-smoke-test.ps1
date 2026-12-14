@@ -33,6 +33,9 @@
   with a temp AVATAR_PIPELINE_HOME. Prints PASS/FAIL per check; exits 1 on
   any failure.
 
+.PARAMETER FactoryAddons
+  Optional comma-separated modules to load on the first pass with factory startup.
+
 .PARAMETER BlenderExe
   Blender executable. Default: env AVATAR_PIPELINE_BLENDER_EXE, else the
   newest Blender under Program Files\Blender Foundation.
@@ -55,6 +58,7 @@
 #>
 param(
     [string]$BlenderExe = "",
+    [string]$FactoryAddons = "",
     [int]$PipelineTimeoutSec = 1200,
     [int]$ProbeTimeoutSec = 300,
     [switch]$KeepTemp,
@@ -119,6 +123,12 @@ function Invoke-Blender {
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $psi.EnvironmentVariables['AVATAR_PIPELINE_HOME'] = $script:HomeDir
+    if ($Arguments -contains '--factory-startup') {
+        foreach ($kind in @('CONFIG', 'EXTENSIONS')) {
+            $dir = Join-Path $script:HomeDir $kind
+            $psi.EnvironmentVariables['BLENDER_USER_' + $kind] = [IO.Directory]::CreateDirectory($dir).FullName
+        }
+    }
 
     Write-Host ("  > {0}" -f $Label) -ForegroundColor Cyan
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -247,6 +257,7 @@ $fixtureRun = Invoke-Blender 'make_synthetic_avatar' @('--background', '--factor
 $fixtureOk = Test-DoneSentinel $fixtureRun
 $BaseBlend = Join-Path $FixtureDir 'base.blend'
 $OutfitFbx = Join-Path $FixtureDir 'outfit.fbx'
+$BuriedFbx = Join-Path $FixtureDir 'buried.fbx'
 Add-Check 'fixture files exist' ((Test-Path -LiteralPath $BaseBlend) -and (Test-Path -LiteralPath $OutfitFbx)) $FixtureDir
 if (-not $fixtureOk -or -not (Test-Path -LiteralPath $BaseBlend) -or -not (Test-Path -LiteralPath $OutfitFbx)) {
     Write-Host "Fixture build failed; see $($fixtureRun.LogPath)" -ForegroundColor Red
@@ -255,8 +266,10 @@ if (-not $fixtureOk -or -not (Test-Path -LiteralPath $BaseBlend) -or -not (Test-
 $baseHash = (Get-FileHash -LiteralPath $BaseBlend -Algorithm SHA256).Hash
 
 $names = @('--body-mesh', 'SynthBody', '--armature', 'SynthRig')
+$firstPass = @()
+if ($FactoryAddons) { $firstPass = @('--factory-startup', '--addons', $FactoryAddons) }
 $passes = @(
-    @{ Name = 'user-addons'; Extra = @(); Probes = $true },
+    @{ Name = 'user-addons'; Extra = $firstPass; Probes = $true },
     @{ Name = 'factory-startup'; Extra = @('--factory-startup'); Probes = $false }
 )
 
@@ -291,9 +304,22 @@ foreach ($pass in $passes) {
     $fullArgs = @('--background') + $pass.Extra + @($BaseBlend, '--python', (Join-Path $BlenderScripts 'outfit_pipeline_cli.py'), '--',
         '--outfit-name', 'SmokeOutfit', '--fbx', $OutfitFbx, '--base-blend', $BaseBlend,
         '--out-blend', (Join-Path $fullDir 'SmokeOutfit.blend'), '--out-fbx', $fullFbx) + $names
+    if (-not $pass.Probes) { $fullArgs += '--no-previews' }
     $fullRun = Invoke-Blender "$($pass.Name) full pipeline" $fullArgs $PipelineTimeoutSec (Join-Path $fullDir 'pipeline.log')
     if (Test-DoneSentinel $fullRun) {
         $d = $fullRun.Done
+        Add-Check "$($pass.Name) full: shared FBX re-import verdict" ($d.export_verified -eq $true)
+        $offset = @($d.alignment.median_offset)
+        $measured = @($d.alignment.mesh_deltas_m.Shirt)
+        $alignedOnce = $offset.Count -eq 3 -and $measured.Count -eq 3 -and
+            [math]::Abs($offset[2] + 0.03) -lt 0.0001 -and
+            [math]::Abs($measured[2] - $offset[2]) -lt 0.0001
+        Add-Check "$($pass.Name) full: parented Shirt moved once" $alignedOnce ("reported {0}; measured {1}" -f ($offset -join ','), ($measured -join ','))
+        $validStats = @($d.fit_to_body_report | Where-Object { $_.avg_displacement_mm -gt $_.max_displacement_mm }).Count -eq 0
+        Add-Check "$($pass.Name) full: displacement average bounded by max" $validStats
+        if ($efitOn) {
+            Add-Check "$($pass.Name) full: lost shape key is named" (Test-LogHasLine $fullRun 'WARN: Elastic Clothing Fit removed shape keys from Shirt: Loose')
+        }
         Write-Host ("    fit_operator={0}; weight_operator={1}" -f (Format-Value $d.fit_operator), (Format-Value $d.weight_operator))
         Show-LogExcerpt $fullRun 'WARN:|efit\.fit pass|RWT OK|RWT failed|data_transfer|nearest-bone|align_to_avatar:|weight_transfer summary|fit_to_body:'
         Add-Check "$($pass.Name) full: fit path matches add-ons" ($d.fit_operator -eq $expectFit) ("expected {0}, got {1}" -f (Format-Value $expectFit), (Format-Value $d.fit_operator))
@@ -311,7 +337,13 @@ foreach ($pass in $passes) {
         Add-Check "$($pass.Name) full: no garment left skinned to a single bone" (($props -contains 'single_bone_meshes') -and (@($d.single_bone_meshes).Count -eq 0)) ("single-bone: " + (Format-Value (@($d.single_bone_meshes) -join ', ')))
         $aligned = @($d.warnings | Where-Object { $_ -like 'aligned to avatar via*' })
         Add-Check "$($pass.Name) full: vendor rig aligned" ($aligned.Count -gt 0) (($aligned | Select-Object -First 1) -join '')
-        Add-Check "$($pass.Name) full: previews rendered" (@($d.preview_paths).Count -gt 0) ("{0} previews, {1} contact sheets" -f @($d.preview_paths).Count, @($d.contact_sheet_paths).Count)
+        if ($pass.Probes) {
+            Add-Check "$($pass.Name) full: previews rendered" (@($d.preview_paths).Count -gt 0) ("{0} previews, {1} contact sheets" -f @($d.preview_paths).Count, @($d.contact_sheet_paths).Count)
+        } else {
+            $skipped = ($null -eq $d.preview_dir) -and (@($d.preview_paths).Count -eq 0) -and
+                (-not (Test-Path -LiteralPath (Join-Path $fullDir 'previews')))
+            Add-Check "$($pass.Name) full: --no-previews skips all rendering" $skipped
+        }
     }
     Test-ExportedFbx "$($pass.Name) full" $fullFbx $fullDir
 
@@ -399,6 +431,20 @@ foreach ($pass in $passes) {
     }
 }
 
+# Exercise the real CLI failure, including the exit code and absence of an FBX.
+$rejectDir = Join-Path $TempRoot 'rejected-fit'
+$rejectBlend = Join-Path $rejectDir 'Buried.blend'
+$rejectFbx = Join-Path $rejectDir 'Buried.fbx'
+$rejectArgs = @('--background', '--factory-startup', $BaseBlend, '--python',
+    (Join-Path $BlenderScripts 'outfit_pipeline_cli.py'), '--', '--outfit-name', 'Buried',
+    '--fbx', $BuriedFbx, '--base-blend', $BaseBlend, '--out-blend', $rejectBlend,
+    '--out-fbx', $rejectFbx, '--no-orient-rotation', '--no-previews') + $names
+$reject = Invoke-Blender 'automatic clipping rejection' $rejectArgs $PipelineTimeoutSec (Join-Path $rejectDir 'pipeline.log')
+$rejected = (-not $reject.TimedOut) -and ($reject.ExitCode -ne 0) -and ($null -eq $reject.Done) -and
+    ($reject.Error -match 'limit 10% per garment.*Shirt has \d+/\d+ buried vertices') -and
+    (Test-Path -LiteralPath $rejectBlend) -and (-not (Test-Path -LiteralPath $rejectFbx))
+Add-Check 'automatic clipping rejection: non-zero, counted, diagnostic blend and no FBX' $rejected $reject.Error
+
 if (-not $SkipFitTools) {
     # (d) graft-flow fit tools (tools/blender/fit) on their own synthetic fixture
     Write-Host ""
@@ -421,6 +467,11 @@ if (-not $SkipFitTools) {
 }
 
 Write-Host ""
+$reviewRun = Invoke-Blender 'rest clipping and alignment fixtures' @(
+    '--background', '--factory-startup', '--python-exit-code', '1', '--python',
+    (Join-Path $SmokeDir 'review_fit_checks.py'), '--', $TempRoot) $ProbeTimeoutSec (Join-Path $TempRoot 'review-fit-checks.log')
+[void](Test-DoneSentinel $reviewRun)
+
 $afterHash = (Get-FileHash -LiteralPath $BaseBlend -Algorithm SHA256).Hash
 Add-Check 'base .blend never modified' ($afterHash -eq $baseHash) ''
 

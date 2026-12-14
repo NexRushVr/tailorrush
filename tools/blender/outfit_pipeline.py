@@ -25,10 +25,16 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import bpy  # type: ignore
 import mathutils  # type: ignore
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fit_provenance import fresh_outputs, fit_attempt, launched_attempt, promote
 
 
 # --- Names (documented defaults only; see module docstring) ---
@@ -634,11 +640,15 @@ def open_base(base_blend: str, new_blend_path: str) -> None:
     All subsequent edits happen on the new file; the base is never written.
     """
     check_base_outputs(base_blend, new_blend_path)
+    fresh_outputs([base_blend], [new_blend_path])
     _log(f"Opening base {base_blend}")
     bpy.ops.wm.open_mainfile(filepath=base_blend)
     Path(new_blend_path).parent.mkdir(parents=True, exist_ok=True)
     _log(f"Saving as {new_blend_path}")
-    bpy.ops.wm.save_as_mainfile(filepath=new_blend_path)
+    result = bpy.ops.wm.save_as_mainfile(filepath=new_blend_path)
+    if "FINISHED" not in result or Path(bpy.data.filepath).resolve() != Path(new_blend_path).resolve():
+        raise RuntimeError("Initial Save As failed or left the wrong file active. Stopping before fitting.")
+    check_base_outputs(base_blend, bpy.data.filepath)
 
 
 # FBX import flags that avoid bone-hierarchy crashes on vendor rigs (found by
@@ -811,6 +821,63 @@ def remove_imported_armatures(armatures: list[bpy.types.Object]) -> list[str]:
     return removed
 
 
+def source_rig_for_alignment(armatures):
+    """One imported rig is supported; guesswork would move every mesh."""
+    if len(armatures) > 1:
+        names = ", ".join(arm.name for arm in armatures)
+        raise RuntimeError(
+            f"ambiguous import: multiple armatures ({names}). "
+            "Choose a single-rig FBX or prep and graft each garment separately."
+        )
+    return armatures[0] if armatures else None
+
+
+def translate_alignment(meshes, median, *, rigs=()):
+    """Translate hierarchy roots exactly once and verify every world-space vertex."""
+    bpy.context.view_layer.update()
+    before = {m: [m.matrix_world @ v.co for v in m.data.vertices] for m in meshes}
+    moving = set(meshes) | set(rigs)
+    trans = mathutils.Matrix.Translation(median)
+    for obj in moving:
+        parent = obj.parent
+        while parent is not None and parent not in moving:
+            parent = parent.parent
+        if parent is None:
+            obj.matrix_world = trans @ obj.matrix_world
+    bpy.context.view_layer.update()
+
+    # Commit transforms to mesh data so subsequent stages see the translation
+    # in object-local coordinates as well as world space.
+    _select_only(meshes)
+    bpy.ops.object.transform_apply(location=True)
+    bpy.context.view_layer.update()
+
+    # Check every vertex after Blender evaluates the hierarchy and applies
+    # transforms. Object origins alone can move when geometry stays in place.
+    mesh_deltas = {}
+    tolerance = 0.0001  # 0.1 mm
+    offset = tuple(round(v, 7) for v in median)
+    for mesh, start in before.items():
+        if not start:
+            continue
+        if len(mesh.data.vertices) != len(start):
+            raise RuntimeError(f"alignment changed vertex count on {mesh.name}")
+        deltas = [mesh.matrix_world @ v.co - co for v, co in zip(mesh.data.vertices, start)]
+        error = max((delta - median).length for delta in deltas)
+        if error > tolerance:
+            raise RuntimeError(
+                f"alignment moved {mesh.name} by the wrong amount "
+                f"(expected {offset} m, maximum vertex error {error * 1000:.3f} mm). "
+                "Check the imported mesh's parents and transform constraints."
+            )
+        measured = [math.fsum(delta[i] for delta in deltas) / len(deltas) for i in range(3)]
+        mesh_deltas[mesh.name] = tuple(round(v, 7) for v in measured)
+        _log(f"align_to_avatar: {mesh.name} expected {offset} m, "
+             f"measured {mesh_deltas[mesh.name]} m (max error {error * 1000:.3f} mm)")
+
+    return mesh_deltas
+
+
 def align_to_avatar(
     meshes: list[bpy.types.Object],
     source_armature: bpy.types.Object | None,
@@ -841,6 +908,7 @@ def align_to_avatar(
         return {"applied": False, "reason": "no common bone names"}
 
     # Per-bone world-space offset from src to dst
+    bpy.context.view_layer.update()
     offsets = []
     for name in common:
         s = source_armature.matrix_world @ src_bones[name].head_local
@@ -862,28 +930,15 @@ def align_to_avatar(
             "median_offset": tuple(round(v, 4) for v in median),
         }
 
-    # Apply via matrix multiplication so we don't depend on mesh origin layout.
-    trans = mathutils.Matrix.Translation(median)
-    for m in meshes:
-        m.matrix_world = trans @ m.matrix_world
-    # Translate the source armature too, so anyone inspecting the .blend later
-    # sees the bind-pose armature lined up with the meshes (and the checkpoint
-    # graft reads aligned rest matrices from it).
-    source_armature.matrix_world = trans @ source_armature.matrix_world
-    bpy.context.view_layer.update()
+    offset = tuple(round(v, 7) for v in median)
+    mesh_deltas = translate_alignment(meshes, median, rigs=(source_armature,))
 
-    # Commit transforms to mesh data so subsequent steps see the new positions
-    # in object-local coordinates as well as world.
-    _select_only(meshes)
-    bpy.ops.object.transform_apply(location=True)
-
-    _log(f"align_to_avatar: translated outfit by {tuple(round(v,4) for v in median)} "
-         f"(median of {n} common bones)")
-
+    _log(f"align_to_avatar: translated outfit by {offset} (median of {n} common bones)")
     return {
         "applied": True,
         "common_bones": n,
-        "median_offset": tuple(round(v, 4) for v in median),
+        "median_offset": offset,
+        "mesh_deltas_m": mesh_deltas,
         "anchor_examples": common[:6],
     }
 
@@ -996,12 +1051,7 @@ def align_to_avatar_via_vertex_groups(
             "median_offset": tuple(round(v, 4) for v in median),
         }
 
-    trans = mathutils.Matrix.Translation(median)
-    for m in meshes:
-        m.matrix_world = trans @ m.matrix_world
-    bpy.context.view_layer.update()
-    _select_only(meshes)
-    bpy.ops.object.transform_apply(location=True)
+    mesh_deltas = translate_alignment(meshes, median)
 
     _log(f"align_to_avatar_via_vertex_groups: translated outfit by "
          f"{tuple(round(v,4) for v in median)} using {len(matched_anchors)} anchor(s)")
@@ -1014,7 +1064,8 @@ def align_to_avatar_via_vertex_groups(
         "applied": True,
         "method": "vertex_groups",
         "anchors": matched_anchors,
-        "median_offset": tuple(round(v, 4) for v in median),
+        "median_offset": tuple(round(v, 7) for v in median),
+        "mesh_deltas_m": mesh_deltas,
     }
 
 
@@ -1046,12 +1097,7 @@ def _align_via_bbox_center(
             "reason": f"bbox z-center already aligned (delta={delta_z:.4f}m)",
         }
 
-    trans = mathutils.Matrix.Translation((0.0, 0.0, delta_z))
-    for m in meshes:
-        m.matrix_world = trans @ m.matrix_world
-    bpy.context.view_layer.update()
-    _select_only(meshes)
-    bpy.ops.object.transform_apply(location=True)
+    mesh_deltas = translate_alignment(meshes, mathutils.Vector((0.0, 0.0, delta_z)))
 
     _log(f"_align_via_bbox_center: translated outfit z by {delta_z:.4f}m to "
          f"match body z-center (caveat: only correct for full-body outfits)")
@@ -1059,7 +1105,8 @@ def _align_via_bbox_center(
     return {
         "applied": True,
         "method": "bbox_center",
-        "z_delta": round(delta_z, 4),
+        "z_delta": round(delta_z, 7),
+        "mesh_deltas_m": mesh_deltas,
     }
 
 
@@ -1149,6 +1196,20 @@ def orient_outfit(
     _log(f"Outfit post-orient bbox: min={tuple(round(v,3) for v in mn)} max={tuple(round(v,3) for v in mx)}")
     _log(f"Decisions: {decisions}")
     return {"decisions": decisions, "warnings": [f"orient: {d}" for d in decisions]}
+
+
+def _authored_shape_keys(mesh):
+    keys = mesh.data.shape_keys
+    return {key.name for key in keys.key_blocks[1:]} if keys else set()
+
+
+def _warn_missing_shape_keys(mesh, authored_keys, warnings):
+    missing = authored_keys - _authored_shape_keys(mesh)
+    if missing:
+        msg = (f"Elastic Clothing Fit removed shape keys from {mesh.name}: "
+               f"{', '.join(sorted(missing))}. Use the checkpoint graft to retain them.")
+        warnings.append(msg)
+        _warn(msg)
 
 
 def fit_elastic(
@@ -1470,6 +1531,7 @@ def _fit_elastic_inner(meshes, body, body_mesh, style):
             # byte-identical when run headless (twice on real outfits, 1.0.6), while it
             # does move the synthetic smoke garment: measure every mesh, don't trust
             before_cos = [v.co.copy() for v in mesh.data.vertices]
+            authored_keys = _authored_shape_keys(mesh)
             for pass_idx in range(1, EFIT_PASSES + 1):
                 # The add-on reads from scene properties - set them before each call.
                 props.clothing_obj = mesh
@@ -1544,6 +1606,8 @@ def _fit_elastic_inner(meshes, body, body_mesh, style):
                     except Exception:
                         pass
                     break  # abort remaining passes for this mesh
+            if _is_alive(mesh):
+                _warn_missing_shape_keys(mesh, authored_keys, warnings)
             if _is_alive(mesh) and len(mesh.data.vertices) == len(before_cos):
                 moved = max(((v.co - b).length for v, b in zip(mesh.data.vertices, before_cos)), default=0.0)
                 moved_mm[mesh.name] = round(moved * 1000.0, 3)
@@ -1608,6 +1672,7 @@ def refit_mesh(
         raise RuntimeError("bpy.ops.efit.fit not registered - is the Elastic Clothing Fit add-on enabled?")
 
     warnings: list[str] = []
+    authored_keys = _authored_shape_keys(mesh)
     with _ctx_view3d():
         _hull_original = _patch_efit_hull_proxy()
         _proxy_original = _patch_efit_create_proxy()
@@ -1677,6 +1742,8 @@ def refit_mesh(
         finally:
             _restore_efit_patches(_hull_original, _proxy_original)
 
+    if _is_alive(mesh):
+        _warn_missing_shape_keys(mesh, authored_keys, warnings)
     return {
         "mesh": mesh_name,
         "passes": extra_passes,
@@ -2029,6 +2096,8 @@ def _weight_transfer_inner(src, target_meshes, armature_name):
 # noise that's invisible at viewing distance; above this clipping is usually
 # visible in-game. Read from <home>/config.json; falls back to 0.05.
 CLIPPING_INSIDE_THRESHOLD = _config_clipping_threshold()
+AUTO_CLIPPING_FAIL_THRESHOLD = 0.10
+FIT_DIAGNOSTIC_GROUP = "ShrunkToBody"
 
 
 def fit_to_body(
@@ -2070,7 +2139,7 @@ def fit_to_body(
     recording the touched verts (auditable; not a bone, so the FBX exporter
     doesn't ship it as a skin cluster).
 
-    Skips rigid props (heels, glasses) - same heuristic as verify_clipping -
+    Skips rigid props (heels, glasses) during reshaping.
     and rigid bands/straps (should_skip_fit_to_body).
 
     Returns per-mesh report list.
@@ -2123,12 +2192,11 @@ def fit_to_body(
         skipped_far = 0
         skipped_misaligned = 0
         already_clear = 0
-        total_disp = 0.0
-        max_disp = 0.0
+        start_world = [mw @ v.co for v in verts]
 
         # ---- Forward pass: outfit verts inside body -> push outward ----
         for i, v in enumerate(verts):
-            world_co = mw @ v.co
+            world_co = start_world[i]
             sn = rot3 @ v.normal
             if sn.length_squared == 0.0:
                 continue
@@ -2150,12 +2218,8 @@ def fit_to_body(
                 continue
 
             new_world = loc + bn * offset
-            old = v.co.copy()
             v.co = mw_inv @ new_world
-            d = (v.co - old).length
             moved_indices.add(i)
-            total_disp += d
-            max_disp = max(max_disp, d)
 
         forward_count = len(moved_indices)
 
@@ -2205,26 +2269,24 @@ def fit_to_body(
                 current_signed = (sp - bp_w).dot(bn_world)
                 if current_signed < offset:
                     push = bn_world * (offset - current_signed)
-                    old = verts[si].co.copy()
                     verts[si].co = mw_inv @ (sp + push)
-                    d = (verts[si].co - old).length
                     if si not in moved_indices:
                         reverse_moved.add(si)
                     moved_indices.add(si)
-                    total_disp += d
-                    max_disp = max(max_disp, d)
 
         reverse_count = len(reverse_moved)
         mesh.data.update()
 
         if moved_indices:
-            vg_name = "ShrunkToBody"
+            vg_name = FIT_DIAGNOSTIC_GROUP
             if vg_name in mesh.vertex_groups:
                 mesh.vertex_groups.remove(mesh.vertex_groups[vg_name])
             mesh.vertex_groups.new(name=vg_name).add(list(moved_indices), 1.0, 'REPLACE')
 
         n_moved = len(moved_indices)
-        avg = (total_disp / n_moved * 1000) if n_moved else 0.0
+        distances = [(mw @ verts[i].co - start_world[i]).length for i in moved_indices]
+        avg = (sum(distances) / n_moved * 1000) if n_moved else 0.0
+        max_disp = max(distances, default=0.0)
         report = {
             "mesh_name": mesh.name,
             "verts_total": total,
@@ -2461,141 +2523,48 @@ def strip_blendshapes(
     return removed
 
 
+def _clipping_tools():
+    fit_dir = str(Path(__file__).resolve().parent / "fit")
+    if fit_dir not in sys.path:
+        sys.path.insert(0, fit_dir)
+    import _rest_clipping
+
+    return _rest_clipping
+
+
 def verify_clipping(
     outfit_meshes: list[bpy.types.Object],
     body_mesh: str = DEFAULT_BODY_MESH,
     *,
     threshold: float = CLIPPING_INSIDE_THRESHOLD,
-    skip_rigid_props: bool = True,
     collect_indices: bool = False,
+    armature_name: str = DEFAULT_ARMATURE,
+    face_mesh: str = DEFAULT_FACE_MESH,
+    collision_meshes=(),
 ) -> list[dict]:
-    """Post-fit BVH-based clipping check.
-
-    For each outfit vertex, find the nearest point on the body mesh. If the
-    vector from vertex -> nearest body point points the SAME direction as the
-    vertex's outward normal (positive dot), the vertex sits inside the body
-    surface - its "outward" direction agrees with going further into the body,
-    which only happens if the body wraps around it.
-
-    Use it for ranking, not as a pass/fail gate: it can over-report when
-    the working .blend has the body posed while the cloth is at rest, and it
-    flags drape garments that legitimately enclose the legs. Back it with the
-    red-body renders (render_clipping_views).
-
-    Aggregates per-mesh and returns a list of report dicts:
-        {
-            "mesh_name": str,
-            "total_verts": int,
-            "inside_count": int,
-            "inside_pct": float,        # 0.0 - 1.0
-            "warn": bool,               # True if inside_pct > threshold
-            "suggestion": str | None,   # remediation hint when warn=True
-            "inside_indices": [int],    # only when collect_indices=True
-        }
-
-    ``collect_indices=True`` additionally records the vertex index of every
-    inside vert (zero extra BVH cost - the loop already knows them). The
-    indices feed render_clipping_views' heatmap pass.
-
-    Rigid props (heels, helmets, accessories - see RIGID_PROP_KEYWORDS) are
-    skipped by default: they're expected to clip into the body cosmetically
-    (e.g. heel sole through floor, glasses through head). Pass
-    skip_rigid_props=False to check them anyway.
-
-    Does NOT modify any geometry. Caller decides what to do with the report.
-    """
-    from mathutils.bvhtree import BVHTree  # type: ignore
-
+    """Measure all evaluated garments against the evaluated body in world space."""
+    clipping = _clipping_tools()
     body = bpy.data.objects.get(body_mesh)
-    if body is None:
-        _log(f"verify_clipping: body mesh {body_mesh!r} not found - skipping")
-        return []
+    if body is None or body.type != "MESH":
+        raise RuntimeError(f"body mesh {body_mesh!r} not found for the clipping audit")
 
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    bvh = BVHTree.FromObject(body, depsgraph)
-
-    body_mat = body.matrix_world
-    body_mat_inv = body_mat.inverted()
-    # Only the body BVH is needed; the vertex-side normal comes from the
-    # outfit mesh below.
-
-    reports: list[dict] = []
-    for mesh in outfit_meshes:
-        if mesh.type != "MESH":
+    armature = bpy.data.objects.get(armature_name)
+    if armature is None or armature.type != "ARMATURE":
+        raise RuntimeError(f"armature {armature_name!r} missing for rest audit")
+    extra = []
+    for name in ([face_mesh] if face_mesh else []) + list(collision_meshes):
+        obj = bpy.data.objects.get(name)
+        if obj is None and name == DEFAULT_FACE_MESH and name not in collision_meshes:
             continue
-        if skip_rigid_props and is_rigid_prop(mesh.name):
-            _log(f"verify_clipping: skipping rigid prop {mesh.name}")
-            continue
-
-        mw = mesh.matrix_world
-        nrm_mat = mw.to_3x3()  # for transforming normals
-        verts = mesh.data.vertices
-        total = len(verts)
-        if total == 0:
-            continue
-
-        inside = 0
-        inside_indices: list[int] = []
-        for v in verts:
-            world_co = mw @ v.co
-            world_n = (nrm_mat @ v.normal)
-            if world_n.length_squared == 0.0:
-                # Degenerate normal - skip rather than divide-by-zero.
-                continue
-            world_n = world_n.normalized()
-
-            # Body BVH lives in the body's local space; transform our query
-            # into that space, find_nearest there, then bring the location
-            # back to world for the sign test.
-            body_local_co = body_mat_inv @ world_co
-            hit = bvh.find_nearest(body_local_co)
-            if hit is None or hit[0] is None:
-                continue
-            location_local, _normal_local, _index, _dist = hit
-            location_world = body_mat @ location_local
-
-            if (location_world - world_co).dot(world_n) > 0.0:
-                inside += 1
-                if collect_indices:
-                    inside_indices.append(v.index)
-
-        inside_pct = inside / total if total else 0.0
-        warn = inside_pct > threshold
-        suggestion = None
-        if warn:
-            # Tier the suggestion by severity.
-            if inside_pct > 0.20:
-                suggestion = (
-                    "consider re-fit with refit_mesh(fit_amount=0.85, "
-                    "proximity_end=0.02, offset=0.002)"
-                )
-            elif inside_pct > 0.10:
-                suggestion = (
-                    "consider refit_mesh(fit_amount=0.82, proximity_end=0.025) "
-                    "or reduce fit_amount to 0.70 if collapse is suspected"
-                )
-            else:
-                suggestion = (
-                    "minor clipping - refit_mesh(proximity_end=0.025) on this "
-                    "mesh alone, or accept as cosmetic"
-                )
-
-        report = {
-            "mesh_name": mesh.name,
-            "total_verts": total,
-            "inside_count": inside,
-            "inside_pct": round(inside_pct, 4),
-            "warn": warn,
-            "suggestion": suggestion,
-        }
-        if collect_indices:
-            report["inside_indices"] = inside_indices
-        reports.append(report)
-        _log(
-            f"verify_clipping: {mesh.name} {inside}/{total} inside "
-            f"({inside_pct*100:.2f}%){' WARN' if warn else ''}"
-        )
-
+        if obj is None or obj.type != "MESH" or obj in outfit_meshes:
+            raise RuntimeError(f"invalid collision mesh {name!r}")
+        extra.append(obj)
+    reports = clipping.measure(body, outfit_meshes, armature=armature, collect_indices=collect_indices, extra=extra)
+    for report in reports:
+        report["warn"] = (report["inside_pct"] > threshold or clipping.verdict(report) != "PASS"
+                          or bool(report.get("triangle_intersections")))
+        report["suggestion"] = "inspect the rest fit and pose renders" if report["warn"] else None
+        _log(clipping.summary(report))
     return reports
 
 
@@ -2704,7 +2673,7 @@ def export_for_vrchat(
         # bones. The exporter accesses context.selected_objects which gets
         # dropped when running under Blender MCP without a 3D-View context.
         with _ctx_view3d():
-            bpy.ops.export_scene.fbx(
+            result = bpy.ops.export_scene.fbx(
                 filepath=out_path,
                 use_selection=True,                     # override preset (preset=False, export-all)
                 use_visible=False,
@@ -2744,6 +2713,8 @@ def export_for_vrchat(
                 axis_forward="-Z",
                 axis_up="Y",
             )
+        if "FINISHED" not in result or not Path(out_path).is_file():
+            raise RuntimeError(f"FBX export did not finish ({result}).")
     finally:
         # Restore visibility so the working .blend doesn't suddenly have the
         # armature + extra outfits visible after export.
@@ -2892,7 +2863,9 @@ def _preview_scene(center, *, shaded: bool = False,
                 scene.collection.objects.link(lo)
                 temp_lights.append(lo)
 
-        yield cam_obj
+        from _cpu_preview import preview
+        with preview(scene, solid=not shaded):
+            yield cam_obj
     finally:
         scene.camera = saved_camera
         scene.render.engine = saved_engine
@@ -2963,6 +2936,14 @@ def _preview_resolution(pv: dict) -> tuple[int, int]:
             int(_HARDCODED_PREVIEWS["resolution"][1]))
 
 
+def _preview_preset(config, preset=None):
+    name = preset or config.get("angle_preset") or "standard"
+    if not isinstance(name, str) or name not in ANGLE_PRESETS:
+        raise ValueError(f"unknown preview angle preset {name!r}; "
+                         f"choose {', '.join(sorted(ANGLE_PRESETS))} or pass --no-previews")
+    return name
+
+
 def render_previews(out_dir: str, meshes: list[bpy.types.Object],
                     armature_name: str = DEFAULT_ARMATURE,
                     *, body_mesh: str = DEFAULT_BODY_MESH,
@@ -2983,15 +2964,10 @@ def render_previews(out_dir: str, meshes: list[bpy.types.Object],
       - ``shaded=True`` (EEVEE): shows MATERIALS/textures. Needs a GPU
         context; judge final material looks in Unity, not here.
     """
+    pv = _config_previews()
+    views = ANGLE_PRESETS[_preview_preset(pv, preset)]
     out_dir_p = Path(out_dir)
     out_dir_p.mkdir(parents=True, exist_ok=True)
-
-    pv = _config_previews()
-    preset_name = preset or pv.get("angle_preset") or "standard"
-    views = ANGLE_PRESETS.get(preset_name)
-    if views is None:
-        _log(f"render_previews: unknown angle preset {preset_name!r}, using 'standard'")
-        views = ANGLE_PRESETS["standard"]
     resolution = _preview_resolution(pv)
 
     arm = bpy.data.objects.get(armature_name)
@@ -3646,6 +3622,65 @@ def render_preview_extras(out_dir: str, meshes: list[bpy.types.Object],
 
 # ---------- top-level ----------
 
+def enforce_clipping_verdict(report, out_blend, threshold=AUTO_CLIPPING_FAIL_THRESHOLD, *, overrides=()):
+    return _clipping_tools().enforce(report, out_blend, threshold=threshold, overrides=overrides)
+
+
+class AutomaticExportError(RuntimeError):
+    anchor = "export-verdict"
+
+    def __init__(self, message, audit=None):
+        super().__init__(message)
+        self.audit = audit or {}
+
+
+def export_verified(out_fbx, out_blend, meshes, armature, body, face, *, diagnostic_meshes=()):
+    """Re-import in a clean Blender process without changing the fit scene."""
+    dest = Path(out_fbx).resolve()
+    verifier = Path(__file__).resolve().parent / "fit" / "export_fbx.py"
+    face = face if bpy.data.objects.get(face) else ""
+    with tempfile.TemporaryDirectory(prefix="verify-fbx-", dir=dest.parent) as folder:
+        # Keep the FBX beside the destination so relative texture references
+        # resolve the same way before and after it is promoted.
+        candidate = dest.parent / f".{Path(folder).name}-{dest.name}"
+        report = Path(folder) / "report.json"
+        try:
+            export_for_vrchat(str(candidate), meshes, armature, body)
+            command = [
+                bpy.app.binary_path, "--background", "--factory-startup", "--disable-autoexec",
+                out_blend, "--python", str(verifier), "--", "--verify-existing", str(candidate),
+                "--armature", armature, "--body-mesh", body, "--face-mesh", face,
+                "--report", str(report),
+            ]
+            for mesh in meshes:
+                command.extend(("--garments", mesh.name))
+                if mesh.name in diagnostic_meshes:
+                    command.extend(("--ignore-weight-group", f"{mesh.name}={FIT_DIAGNOSTIC_GROUP}"))
+            # Factory startup can synchronize extension dependencies. Keep both
+            # paths separate from the user's installation and create them first.
+            env = os.environ.copy()
+            for kind in ("CONFIG", "EXTENSIONS"):
+                scratch = Path(folder) / kind.lower()
+                scratch.mkdir()
+                env["BLENDER_USER_" + kind] = str(scratch)
+            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     encoding="utf-8", errors="replace", timeout=600, check=False, env=env)
+            verification = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+            if process.returncode != 0 or verification.get("verified") is not True:
+                errors = verification.get("problems") or process.stdout.strip().splitlines()[-8:]
+                raise AutomaticExportError("automatic FBX verification failed: " + " | ".join(errors),
+                                           {"export": verification})
+            promote(candidate, dest)
+            verification["fbx"] = str(dest)
+            return verification
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+            if isinstance(exc, AutomaticExportError):
+                raise
+            raise AutomaticExportError(f"automatic FBX export failed: {exc}") from exc
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
 def run_pipeline(
     outfit_name: str,
     outfit_fbx: str,
@@ -3658,6 +3693,41 @@ def run_pipeline(
     armature: str = DEFAULT_ARMATURE,
     face_mesh: str = DEFAULT_FACE_MESH,
     orient_rotation: bool = True,
+    previews: bool = True,
+    allow_burial=(),
+    collision_meshes=(),
+    launch_token=None,
+) -> dict:
+    """Fit a copy, verify the exported asset, and record whether Unity may reuse it."""
+    dest = Path(out_fbx)
+    context = (launched_attempt(dest, launch_token) if launch_token
+               else fit_attempt(dest, source=outfit_fbx))
+    with context:
+        check_base_outputs(base_blend, out_blend, out_fbx)
+        fresh_outputs([base_blend, outfit_fbx], [out_blend, out_fbx, str(out_blend) + "1"])
+        if previews:
+            fresh_outputs([], [Path(out_fbx).parent / "previews" / outfit_name])
+        return _fit_and_export(outfit_name, outfit_fbx, base_blend, out_blend, out_fbx, style,
+                               body_mesh=body_mesh, armature=armature, face_mesh=face_mesh,
+                               orient_rotation=orient_rotation, previews=previews, allow_burial=allow_burial,
+                               collision_meshes=collision_meshes)
+
+
+def _fit_and_export(
+    outfit_name: str,
+    outfit_fbx: str,
+    base_blend: str,
+    out_blend: str,
+    out_fbx: str,
+    style: str = "auto",
+    *,
+    body_mesh: str = DEFAULT_BODY_MESH,
+    armature: str = DEFAULT_ARMATURE,
+    face_mesh: str = DEFAULT_FACE_MESH,
+    orient_rotation: bool = True,
+    previews: bool = True,
+    allow_burial=(),
+    collision_meshes=(),
 ) -> dict:
     """Full automatic fit: open base -> import -> align -> orient -> elastic
     fit -> parent -> weight transfer -> drop vendor armature -> fit_to_body
@@ -3666,8 +3736,7 @@ def run_pipeline(
     ``body_mesh`` / ``armature`` / ``face_mesh`` (the CLI's --body-mesh /
     --armature / --face-mesh) name the base avatar's objects and are threaded
     explicitly into every stage (stage functions call the armature
-    ``armature_name``). ``face_mesh`` is only recorded (no stage here edits
-    the face). ``orient_rotation=False`` disables orient_outfit's -90X flip
+    ``armature_name``). ``face_mesh`` joins the body in the collision audit. ``orient_rotation=False`` disables orient_outfit's -90X flip
     for outfits it tips over.
     """
     armature_name = armature
@@ -3676,7 +3745,9 @@ def run_pipeline(
         style = detect_style_from_name(outfit_name)
         warnings.append(f"auto-detected style={style!r} from outfit name {outfit_name!r}")
 
-    check_base_outputs(base_blend, out_fbx)
+    if previews:
+        _preview_preset(_config_previews())
+
     open_base(base_blend, out_blend)
     for label, name, kind in (("body mesh", body_mesh, "MESH"),
                               ("armature", armature_name, "ARMATURE")):
@@ -3697,7 +3768,7 @@ def run_pipeline(
     # before fitting - turns a hard cross-body fit into a near-trivial one.
     align_result = align_to_avatar(
         meshes,
-        imported_armatures[0] if imported_armatures else None,
+        source_rig_for_alignment(imported_armatures),
         armature_name,
     )
     if align_result.get("applied"):
@@ -3791,19 +3862,11 @@ def run_pipeline(
 
     bpy.ops.wm.save_mainfile()
 
-    # Quality gate: BVH-based clipping check on the now-fitted outfit. Runs
-    # AFTER fit + RWT + fit_to_body so we measure the geometry that will
-    # actually ship. Skips rigid props (heels, glasses, etc.) - those are
-    # allowed to clip into the body cosmetically. Doesn't fail the run;
-    # warnings flow into the result so the user sees them in the summary.
-    clipping_report: list[dict] = []
-    try:
-        # collect_indices feeds render_clipping_views' inside-vert heatmap
-        # (zero extra BVH cost - the verify loop already knows the indices).
-        clipping_report = verify_clipping(meshes, body_mesh, collect_indices=True)
-    except Exception as e:
-        warnings.append(f"verify_clipping failed: {e}")
-        _log(f"verify_clipping raised {type(e).__name__}: {e} (continuing)")
+    # Audit the candidate before export. A failed or unavailable audit cannot
+    # validate the fit, so leave the saved blend for inspection.
+    clipping_report = verify_clipping(meshes, body_mesh, collect_indices=True, armature_name=armature_name,
+                                      face_mesh=face_mesh, collision_meshes=collision_meshes)
+    enforce_clipping_verdict(clipping_report, out_blend, overrides=allow_burial)
 
     for r in clipping_report:
         if r.get("warn"):
@@ -3813,35 +3876,39 @@ def run_pipeline(
                 f"({r['inside_pct']*100:.1f}%) - {r['suggestion']}"
             )
 
-    export_for_vrchat(out_fbx, meshes, armature_name, body_mesh)
+    diagnosed = {r["mesh_name"] for r in fit_body_reports
+                 if r.get("verts_pushed_forward", 0) or r.get("verts_pushed_reverse", 0)}
+    try:
+        verification = export_verified(out_fbx, out_blend, meshes, armature_name, body_mesh, face_mesh,
+                                       diagnostic_meshes=diagnosed)
+    except AutomaticExportError as exc:
+        exc.audit["clipping_report"] = clipping_report
+        raise
 
     # Visual verification step - Workbench renders agents can review without
     # opening Blender. Lives next to the output FBX so previews follow the
     # export wherever it goes.
-    preview_dir = str(Path(out_fbx).parent / "previews" / outfit_name)
+    preview_dir = None
     preview_paths: list[str] = []
-    try:
-        preview_paths = render_previews(preview_dir, meshes, armature_name, body_mesh=body_mesh)
-    except Exception as e:
-        warnings.append(f"render_previews failed: {e}")
-        _log(f"render_previews top-level failed: {type(e).__name__}: {e}")
-
-    # Region shots / clipping visualization / close-ups / contact sheets -
-    # every stage is warnings-not-fatal inside render_preview_extras.
     preview_extras = {"closeup_paths": [], "region_paths": [],
                       "clipping_view_paths": [], "contact_sheet_paths": []}
-    try:
-        preview_extras = render_preview_extras(
-            preview_dir, meshes, armature_name,
-            body_mesh=body_mesh,
-            preview_paths=preview_paths,
-            clipping_report=clipping_report,
-            warnings=warnings,
-        )
-    except Exception as e:
-        warnings.append(f"preview extras failed: {e}")
-        _log(f"render_preview_extras top-level failed: {type(e).__name__}: {e}")
+    if previews:
+        preview_dir = str(Path(out_fbx).parent / "previews" / outfit_name).replace("\\", "/")
+        try:
+            preview_paths = render_previews(preview_dir, meshes, armature_name, body_mesh=body_mesh)
+            preview_extras = render_preview_extras(
+                preview_dir, meshes, armature_name,
+                body_mesh=body_mesh,
+                preview_paths=preview_paths,
+                clipping_report=clipping_report,
+                warnings=warnings,
+            )
+        except Exception as e:
+            warnings.append(f"preview rendering failed: {e}")
+            _log(f"preview rendering failed: {type(e).__name__}: {e}")
 
+    for report in clipping_report:
+        report.pop("inside_indices", None)
     return {
         "outfit_name": outfit_name,
         "style": style,
@@ -3860,7 +3927,9 @@ def run_pipeline(
         "single_bone_meshes": wt_result.get("single_bone", []),
         "fit_to_body_report": fit_body_reports,
         "clipping_report": clipping_report,
-        "preview_dir": preview_dir.replace("\\", "/"),
+        "export_verified": verification["verified"],
+        "alignment": align_result,
+        "preview_dir": preview_dir,
         "preview_paths": preview_paths,
         "contact_sheet_paths": preview_extras["contact_sheet_paths"],
         "closeup_paths": preview_extras["closeup_paths"],

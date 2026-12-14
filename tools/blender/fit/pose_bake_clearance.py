@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as C  # noqa: E402
+from pose_clip_audit import eval_mesh, measure  # noqa: E402
 
 import bpy  # noqa: E402
 from mathutils import Matrix  # noqa: E402
@@ -32,6 +33,7 @@ def build_parser():
     p.add_argument("--bake", action="append", default=[], required=True, metavar='"pose,pose:MeshA|MeshB"',
                    help="poses (comma-separated) and the garments to fix in them (repeatable)")
     C.add_name_args(p)
+    C.add_collision_args(p)
     p.add_argument("--poses", help="pose JSON (default: fit/poses_default.json)")
     p.add_argument("--bone-map", help="JSON file or inline JSON mapping roles to bones")
     C.add_heels_arg(p, "evaluate the body (and garments that carry it) with this shape key at 1.0 (default: none)")
@@ -81,7 +83,8 @@ def skin_matrix(arm, names, v):
 def main():
     args = C.parse_args(build_parser())
     out = C.check_output(args)
-    body = C.get_body(args)
+    surfaces = C.collision_objects(args)
+    body = surfaces[0]
     arm = C.get_armature(args)
     specs = [parse_bake(s) for s in args.bake]
     all_poses = sorted({p for poses, _ in specs for p in poses})
@@ -90,7 +93,7 @@ def main():
     for _, targets in specs:
         for t in targets:
             o = C.get_object(t, "MESH", "--bake garment")
-            if o == body:
+            if o in surfaces:
                 raise C.PipelineError("'%s' is the body mesh, not a garment" % t)
             pieces[t] = o
     if args.heels_key:
@@ -100,7 +103,7 @@ def main():
     saved_keys = C.set_shape_key([body] + list(pieces.values()), args.heels_key, 1.0) if args.heels_key else []
     state = C.PoseState(arm)
     arm_w3 = arm.matrix_world.to_3x3()
-    report = {}
+    report, final_poses, achieved, rest = {}, {}, {}, {}
     try:
         for (pose_list, targets), raw in zip(specs, args.bake):
             for rnd in range(args.rounds):
@@ -109,11 +112,7 @@ def main():
                 for pn in pose_list:
                     state.apply(poses[pn])
                     dg = bpy.context.evaluated_depsgraph_get()
-                    bev = body.evaluated_get(dg)
-                    bm = bev.to_mesh()
-                    bmw = bev.matrix_world
-                    bvh = BVHTree.FromPolygons([bmw @ v.co for v in bm.vertices], [tuple(p.vertices) for p in bm.polygons])
-                    bev.to_mesh_clear()
+                    bvh = C.collision_surface(surfaces)[0]
                     for tname in targets:
                         piece = pieces[tname]
                         # world delta -> armature space -> back to rest -> piece local space
@@ -153,12 +152,34 @@ def main():
                 print("  %s round %d: moved %d, worst %.2fmm" % (raw, rnd, moved_total, worst * 1000))
                 if moved_total == 0:
                     break
+        # Re-audit final geometry after all rounds. A later pose can undo
+        # clearance gained in an earlier one.
+        state.clear()
+        dg = bpy.context.evaluated_depsgraph_get()
+        body_surface = C.collision_surface(surfaces)
+        rest_measurements = {}
+        for name, piece in pieces.items():
+            rest[name], buried, edges = measure(piece, dg, body_surface, 0.0005, None)
+            rest_measurements[name] = (buried, edges)
+        for pn, spec in poses.items():
+            state.apply(spec)
+            achieved[pn] = state.achieved(spec)
+            dg = bpy.context.evaluated_depsgraph_get()
+            body_surface = C.collision_surface(surfaces)
+            final_poses[pn] = {}
+            for name, piece in pieces.items():
+                metrics, _, _ = measure(piece, dg, body_surface, 0.0005, rest_measurements[name])
+                final_poses[pn][name] = metrics
+                print("  %s %s: final %d buried, %d triangle crossings" % (
+                    pn, name, metrics["buried"], metrics["triangle_intersections"]))
     finally:
         state.restore()
         C.restore_values(saved_keys)
 
     C.save_blend(out)
-    C.finish(TOOL, {"rounds": report, "bone_map": used_map, "margin_m": args.margin}, args, out=out, files=[out])
+    C.finish(TOOL, {"rounds": report, "bone_map": used_map, "margin_m": args.margin,
+                    "poses": final_poses, "rest": rest, "achieved": achieved,
+                    "buried_mm": 0.5}, args, out=out, files=[out])
 
 
 if __name__ == "__main__":

@@ -32,6 +32,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from fit_help import HelpArgumentParser, emit_error
+from fit_provenance import _digest
+
 from . import config as _config
 from . import paths
 from . import vendor_lib as _vendor_lib
@@ -392,6 +395,14 @@ def extract_and_locate_fbx(
 
     archive_dir = paths.outfit_archive_dir(outfit_name)
     extracted_dir = paths.outfit_extracted_dir(outfit_name)
+    source_sha256 = _digest(src)
+    if extracted_dir.is_dir() and any(extracted_dir.iterdir()):
+        previous = read_metadata(outfit_name)
+        archived = archive_dir / Path(previous.get("src_filename") or "").name
+        if (not archived.is_file() or _digest(archived) != source_sha256
+                or previous.get("source_sha256", source_sha256) != source_sha256):
+            raise ValueError(f"Library entry {outfit_name!r} already contains extracted files from "
+                             "a different or unverified source. Use a new outfit name or the original archive.")
     explicit: dict[Path, Path] = {}
     for package in companion_packages or []:
         if package.suffix.lower() != ".unitypackage" or not package.is_file():
@@ -437,6 +448,7 @@ def extract_and_locate_fbx(
     write_metadata(
         outfit_name,
         src_filename=src.name,
+        source_sha256=source_sha256,
         archived_to=_stringify(archived_to),
         extracted_to=_stringify(extracted_dir),
         primary_fbx=_stringify(fbx),
@@ -463,9 +475,8 @@ def extract_and_locate_fbx(
 # ---------- CLI ----------
 
 def _main(argv: list[str] | None = None):
-    import argparse
-    ap = argparse.ArgumentParser(prog="run.py prep",
-                                 description="Extract outfit archive and locate FBX.")
+    ap = HelpArgumentParser(prog="run.py prep", description="Extract outfit archive and locate FBX.")
+    ap.tool = "prep"
     ap.add_argument("source", nargs="?", help="archive path or substring (defaults to newest in Downloads)")
     ap.add_argument("--name", help="override derived outfit name")
     ap.add_argument("--move", action="store_true", help="move the original download after successful prep")
@@ -474,8 +485,12 @@ def _main(argv: list[str] | None = None):
                     help="copy a confirmed .unitypackage in place of automatic package selection (repeatable)")
     args = ap.parse_args(argv)
 
-    result = extract_and_locate_fbx(args.source, args.name, move_archive=args.move,
-                                    companion_packages=args.companion)
+    try:
+        result = extract_and_locate_fbx(args.source, args.name, move_archive=args.move,
+                                        companion_packages=args.companion)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+        emit_error("prep", exc, outfit=args.name or "")
+        return 1
     print(f"outfit_name:     {result.outfit_name}")
     print(f"name candidates: {result.candidate_names}")
     print(f"src_archive:     {result.src_archive}")
@@ -485,4 +500,4 @@ def _main(argv: list[str] | None = None):
 
 
 if __name__ == "__main__":
-    _main()
+    raise SystemExit(_main())

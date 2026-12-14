@@ -48,8 +48,8 @@ Ask before installing anything; point to the official download pages.
 A profile tells every tool where the user's base avatar lives and what its objects
 are called. Gather the facts instead of guessing:
 
-1. Ask for the base avatar `.blend` (their own edited copy, never a vendor original they
-   can't replace), the Unity base project, and the folder where outfit projects should go.
+1. Ask for the base avatar `.blend`. For users who want Unity wiring, also
+   gather the Unity base project and the folder for outfit projects.
 2. Get the exact body, armature and optional face object names from the Blender Outliner or Blender MCP.
    Verify those names with the probe using the executable path the doctor printed:
    ```powershell
@@ -57,7 +57,7 @@ are called. Gather the facts instead of guessing:
    ```
    Replace `Body`, `Armature` and `Face` with the actual names. If the probe reports a missing
    object, check the Blender Outliner or Blender MCP again before saving the profile.
-3. Find the main scene in the Unity project (`Assets/**/*.unity` that contains the avatar).
+3. For Unity wiring, find the main scene in the Unity project (`Assets/**/*.unity` that contains the avatar).
 4. Create and activate it:
    ```powershell
    python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" profiles init ExampleBase `
@@ -70,6 +70,8 @@ are called. Gather the facts instead of guessing:
    python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" profiles use ExampleBase
    python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" profiles validate
    ```
+   For Blender-only use, omit the three Unity flags. Use `run_blender` or
+   `pipeline --skip-unity` and set up the Unity fields later if needed.
    `profiles list` / `profiles show` inspect existing ones. Profiles live in
    `~/.avatar-pipeline/profiles/` (or `$env:AVATAR_PIPELINE_HOME`), never in the plugin folder.
 

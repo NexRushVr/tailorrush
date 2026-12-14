@@ -23,7 +23,7 @@ EXPECTED_MODULES = {
     "__init__", "alcom", "blender_launch", "blender_runner", "config", "doctor", "favorites",
     "look_sheet", "manifest", "paths", "pipeline", "prep", "profiles", "run_blender", "run_unity",
     "state", "unity_hub", "unity_runner", "unitypackage_inspect", "vendor_lib",
-    "colorway_sheet", "material_deps", "streaming_mips", "vrcx_usage",
+    "colorway_sheet", "help_prompt", "material_deps", "streaming_mips", "vrcx_usage",
 }
 NOT_PORTED = ("genai", "gen_pipeline", "gen_set", "retexture", "run_gen_blender", "run_reference",
               "store_parser", "optimize_clones", "material_variants", "backup", "controlcenter")

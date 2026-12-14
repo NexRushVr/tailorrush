@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fit_help import HelpArgumentParser, emit_error
+
 from . import run_py_command
 from . import config as _config
 
@@ -78,9 +80,6 @@ PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _REQUIRED_FIELDS = (
     "name",
     "blender_base_blend",
-    "unity_base_project",
-    "unity_main_scene",
-    "unity_projects_root",
     "outfit_naming_template",
 )
 
@@ -116,9 +115,9 @@ class Profile:
 
     name: str
     blender_base_blend: Path
-    unity_base_project: Path
+    unity_base_project: Path | None
     unity_main_scene: str
-    unity_projects_root: Path
+    unity_projects_root: Path | None
     outfit_naming_template: str
     blender_body_mesh: str = DEFAULT_BODY_MESH
     blender_armature: str = DEFAULT_ARMATURE
@@ -142,6 +141,20 @@ class Profile:
         """Where Blender outputs land: ``blender_output_dir`` when set, else
         the folder of the base ``.blend``."""
         return self.blender_output_dir or self.blender_base_dir
+
+    def require_unity(self, *, scene: bool = True) -> Path:
+        """Return the configured Unity template or explain how to enable Unity stages."""
+        missing = []
+        if self.unity_base_project is None:
+            missing.append("unity_base_project")
+        if scene and not self.unity_main_scene:
+            missing.append("unity_main_scene")
+        if missing:
+            raise ProfileError(
+                f"Unity is not configured for profile {self.name!r}. Set "
+                f"{', '.join(missing)} in {profile_path(self.name)} before running this Unity stage."
+            )
+        return self.unity_base_project
 
     def avatar_name(self, outfit_name: str) -> str:
         return self.outfit_naming_template.format(outfit=outfit_name, name=self.name)
@@ -209,9 +222,9 @@ class Profile:
         return cls(
             name=str(data["name"]).strip(),
             blender_base_blend=Path(str(data["blender_base_blend"]).strip()),
-            unity_base_project=Path(str(data["unity_base_project"]).strip()),
-            unity_main_scene=str(data["unity_main_scene"]).strip().replace("\\", "/"),
-            unity_projects_root=Path(str(data["unity_projects_root"]).strip()),
+            unity_base_project=_opt_path("unity_base_project"),
+            unity_main_scene=_text("unity_main_scene", "").replace("\\", "/"),
+            unity_projects_root=_opt_path("unity_projects_root"),
             outfit_naming_template=str(data["outfit_naming_template"]),
             blender_body_mesh=_text("blender_body_mesh", DEFAULT_BODY_MESH),
             blender_armature=_text("blender_armature", DEFAULT_ARMATURE),
@@ -541,36 +554,39 @@ def validate_profile(profile: Profile) -> list[ProfileIssue]:
                                        f"{profile.blender_output_dir}")
 
     proj = profile.unity_base_project
-    proj_ok = proj.is_dir()
-    if not proj_ok:
-        err("unity_base_project", f"folder not found: {proj}")
-    else:
-        if not (proj / "Assets").is_dir():
-            err("unity_base_project", f"not a Unity project (no Assets/ folder): {proj}")
-        if read_project_unity_version(proj) is None:
-            err("unity_base_project",
-                f"no ProjectSettings/ProjectVersion.txt (open the project in Unity once): {proj}")
+    proj_ok = proj is not None and proj.is_dir()
+    if proj is not None:
+        if not proj_ok:
+            err("unity_base_project", f"folder not found: {proj}")
+        else:
+            if not (proj / "Assets").is_dir():
+                err("unity_base_project", f"not a Unity project (no Assets/ folder): {proj}")
+            if read_project_unity_version(proj) is None:
+                err("unity_base_project",
+                    f"no ProjectSettings/ProjectVersion.txt (open the project in Unity once): {proj}")
 
     scene = profile.unity_main_scene
-    if not scene.startswith("Assets/") or not scene.lower().endswith(".unity"):
-        err("unity_main_scene",
-            f"must be a project-relative scene path like Assets/ExampleBase/ExampleBase.unity (got {scene!r})")
-    elif proj_ok and not (proj / scene).is_file():
-        err("unity_main_scene", f"scene not found in the base project: {proj / scene}")
+    if scene:
+        if not scene.startswith("Assets/") or not scene.lower().endswith(".unity"):
+            err("unity_main_scene",
+                f"must be a project-relative scene path like Assets/ExampleBase/ExampleBase.unity (got {scene!r})")
+        elif proj_ok and not (proj / scene).is_file():
+            err("unity_main_scene", f"scene not found in the base project: {proj / scene}")
 
     imp = profile.unity_outfit_import_dir
     if not (imp == "Assets" or imp.startswith("Assets/")) or ".." in imp.split("/"):
         err("unity_outfit_import_dir", f"must be a folder under Assets/ (got {imp!r})")
 
     root = profile.unity_projects_root
-    if not root.is_absolute():
-        err("unity_projects_root", f"must be an absolute folder path: {root}")
-    else:
-        if not root.is_dir():
-            warn("unity_projects_root", f"folder does not exist yet (clone mode creates it): {root}")
-        if _is_within(root, proj):
-            err("unity_projects_root",
-                "must not be inside unity_base_project (a clone would copy itself)")
+    if root is not None:
+        if not root.is_absolute():
+            err("unity_projects_root", f"must be an absolute folder path: {root}")
+        else:
+            if not root.is_dir():
+                warn("unity_projects_root", f"folder does not exist yet (clone mode creates it): {root}")
+            if proj is not None and _is_within(root, proj):
+                err("unity_projects_root",
+                    "must not be inside unity_base_project (a clone would copy itself)")
 
     template = profile.outfit_naming_template
     try:
@@ -639,8 +655,7 @@ def _cmd_list() -> int:
     names = list_profiles()
     if not names:
         print(f"no profiles yet in {profiles_dir()}")
-        print(f"create one: {run_py_command()} profiles init <Name> --base-blend <file.blend> "
-              "--unity-base-project <project> --unity-scene Assets/<...>.unity --projects-root <folder>")
+        print(f"create one: {run_py_command()} profiles init <Name> --base-blend <file.blend>")
         return 0
     active = active_profile_name()
     print(f"profiles in {profiles_dir()}:")
@@ -657,7 +672,7 @@ def _cmd_show(name: str | None) -> int:
         target = name or get_active_profile_name()
         profile = load_profile(target)
     except (FileNotFoundError, ProfileError) as e:
-        print(f"ERROR: {e}")
+        emit_error("profiles", e)
         return 1
     print(json.dumps(profile.to_dict(), indent=2))
     return 0
@@ -667,7 +682,7 @@ def _cmd_use(name: str) -> int:
     try:
         set_active_profile(name)
     except FileNotFoundError as e:
-        print(f"ERROR: {e}")
+        emit_error("profiles", e)
         return 1
     print(f"active profile: {name}")
     return 0
@@ -676,15 +691,18 @@ def _cmd_use(name: str) -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     name = args.name
     if not PROFILE_NAME_RE.match(name):
-        print(f"ERROR: profile name {name!r} must use letters, digits, '_', '-' or '.' only")
+        emit_error("profiles", f"profile name {name!r} must use letters, digits, '_', '-' or '.' only")
         return 1
     path = profile_path(name)
     if path.exists():
-        print(f"ERROR: profile {name!r} already exists: {path}")
+        emit_error("profiles", f"profile {name!r} already exists: {path}")
         print("  edit that file, or choose another name")
         return 1
 
-    base_project = _abs_posix(args.unity_base_project)
+    base_project = _abs_posix(args.unity_base_project) if args.unity_base_project else ""
+    if args.unity_scene and os.path.isabs(args.unity_scene) and not base_project:
+        emit_error("profiles", "an absolute --unity-scene needs --unity-base-project")
+        return 1
     data = {
         "name": name,
         "blender_base_blend": _abs_posix(args.base_blend),
@@ -693,9 +711,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "blender_face_mesh": args.face_mesh,
         "blender_output_dir": "",
         "unity_base_project": base_project,
-        "unity_main_scene": _normalize_scene(args.unity_scene, base_project),
+        "unity_main_scene": _normalize_scene(args.unity_scene, base_project) if args.unity_scene else "",
         "unity_outfit_import_dir": DEFAULT_OUTFIT_IMPORT_DIR,
-        "unity_projects_root": _abs_posix(args.projects_root),
+        "unity_projects_root": _abs_posix(args.projects_root) if args.projects_root else "",
         # {name} is expanded now so the stored template reads literally.
         "outfit_naming_template": args.naming_template.replace("{name}", name),
         "physbone_reference_scene": "",
@@ -706,7 +724,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     try:
         profile = Profile.from_dict(data)
     except ProfileError as e:
-        print(f"ERROR: {e}")
+        emit_error("profiles", e)
         return 1
 
     if args.no_validate:
@@ -714,8 +732,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     else:
         issues = validate_profile(profile)
         if has_errors(issues):
-            print(f"ERROR: profile {name!r} was NOT written - fix these first "
-                  "(or pass --no-validate to write it anyway):")
+            emit_error("profiles", f"profile {name!r} was NOT written - "
+                       + " | ".join(str(issue) for issue in issues if issue.level == "error"))
             _print_issues(issues)
             return 1
 
@@ -738,25 +756,31 @@ def _cmd_validate(name: str | None) -> int:
         target = name or get_active_profile_name()
         profile = load_profile(target)
     except (FileNotFoundError, ProfileError) as e:
-        print(f"ERROR: {e}")
+        emit_error("profiles", e)
         return 1
     issues = validate_profile(profile)
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level != "error"]
     _print_issues(issues)
     if errors:
-        print(f"profile {target!r}: {len(errors)} error(s), {len(warnings)} warning(s) "
-              f"- edit {profile_path(target)}")
+        emit_error("profiles", f"profile {target!r}: {len(errors)} error(s), {len(warnings)} warning(s) "
+                   f"- edit {profile_path(target)}. " + " | ".join(str(issue) for issue in errors))
         return 1
     print(f"profile {target!r}: OK ({len(warnings)} warning(s))")
     return 0
 
 
+class ProfileArgumentParser(HelpArgumentParser):
+    tool = "profiles"
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = ProfileArgumentParser(
         prog="run.py profiles",
         description="Manage avatar profiles (one JSON per base avatar).")
-    sub = ap.add_subparsers(dest="cmd", metavar="{list,show,use,init,validate}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{list,show,use,init,validate}",
+                            parser_class=ProfileArgumentParser)
+
     sub.required = True
 
     sub.add_parser("list", help="list profiles and mark the active one")
@@ -770,11 +794,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="create a profile (validates paths first)")
     p_init.add_argument("name", help="profile name, e.g. ExampleBase")
     p_init.add_argument("--base-blend", required=True, help="base avatar .blend (never modified)")
-    p_init.add_argument("--unity-base-project", required=True,
+    p_init.add_argument("--unity-base-project",
                         help="base Unity project folder (template for clones)")
-    p_init.add_argument("--unity-scene", required=True,
+    p_init.add_argument("--unity-scene",
                         help="scene path inside the project, e.g. Assets/ExampleBase/ExampleBase.unity")
-    p_init.add_argument("--projects-root", required=True,
+    p_init.add_argument("--projects-root",
                         help="folder where per-outfit clone projects are created")
     p_init.add_argument("--body-mesh", default=DEFAULT_BODY_MESH)
     p_init.add_argument("--armature", default=DEFAULT_ARMATURE)
@@ -792,6 +816,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except (OSError, ProfileError) as exc:
+        emit_error("profiles", exc)
+        return 1
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "list":
         return _cmd_list()
     if args.cmd == "show":

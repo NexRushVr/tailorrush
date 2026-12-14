@@ -18,15 +18,21 @@ include it only when the FBX replaces the whole avatar model.
         --python tools/blender/fit/export_fbx.py -- \
         --garments "Top|Skirt" --out <ExampleOutfit.fbx> [--include-body]
 
-Fails (exit 1) when the re-import's mesh or bone count differs from what shipped.
+Use --verify-existing <file.fbx> in place of --out to check an existing file
+against this blend without writing the FBX. Verification checks mesh identity,
+vertex/key counts, material slot names/order, bone hierarchy, and each vertex's
+normalized bone weights (absolute tolerance 0.0001).
 """
 import os
+from pathlib import Path
+import uuid
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as C  # noqa: E402
 
 import bpy  # noqa: E402
+from _export_verify import compare_export, normalized_weights  # noqa: E402
 
 TOOL = "export_fbx"
 
@@ -49,21 +55,84 @@ FBX_SETTINGS = dict(
 
 def build_parser():
     p = C.make_parser(TOOL, __doc__)
-    p.add_argument("--out", required=True, help="FBX path to write")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--out", help="FBX path to write and verify")
+    mode.add_argument("--verify-existing", metavar="FILE", help="verify an existing FBX without writing it")
     C.add_garment_args(p, "at least one of --garments/--garment-prefix/--include-body/--extra")
     p.add_argument("--include-body", action="store_true", help="also ship the body (and face) meshes")
     p.add_argument("--extra", action="append", default=[], metavar='"A|B"',
                    help="other base meshes to ship, e.g. hair (repeatable)")
+    p.add_argument("--rigid", action="append", default=[], metavar="MESH=BONE",
+                   help="an unskinned mesh intentionally parented directly to this rig bone")
+    p.add_argument("--ignore-weight-group", action="append", default=[], metavar="MESH=GROUP",
+                   help="exclude a declared mask or diagnostic group from the skin comparison")
     C.add_name_args(p)
     C.add_report_arg(p)
     return p
 
 
+def bone_parents(arm):
+    return {bone.name: bone.parent.name if bone.parent else None for bone in arm.data.bones}
+
+
+def mesh_snapshot(obj, arm, ignore=()):
+    names = {group.index: group.name for group in obj.vertex_groups if group.name not in ignore}
+    modifiers = [m for m in obj.modifiers if m.type == "ARMATURE"]
+    if any(m.vertex_group for m in modifiers):
+        raise C.PipelineError("unsupported Armature influence mask on " + obj.name
+                              + ". Bake the influence into skin weights on a copy before export.")
+    skin_bound = (
+        arm is not None and len(modifiers) == 1 and modifiers[0].object == arm
+        and modifiers[0].use_vertex_groups and modifiers[0].show_viewport and modifiers[0].show_render
+    )
+    bone_parent = (obj.parent_bone if arm is not None and obj.parent == arm
+                   and obj.parent_type == "BONE" else None)
+    weights = [
+        normalized_weights((names[group.group], group.weight) for group in vertex.groups if group.group in names)
+        for vertex in obj.data.vertices
+    ]
+    weighted_names = {name for vertex in weights for name in vertex}
+    return {
+        "verts": len(obj.data.vertices),
+        "keys": len(obj.data.shape_keys.key_blocks) if obj.data.shape_keys else 0,
+        "vgroups": len(obj.vertex_groups),
+        "materials": [slot.material.name if slot.material else None for slot in obj.material_slots],
+        "weighted_groups": sorted(weighted_names),
+        "skin_bound": skin_bound,
+        "bone_parent": bone_parent,
+        "deforming_bones": sorted(b.name for b in arm.data.bones
+                                  if b.use_deform and b.name in weighted_names) if arm else [],
+    }, weights
+
+
+def export_declarations(ship, hierarchy, rigid_args, ignored_args):
+    names = {o.name: o for o in ship}
+    rigid, ignored = {}, {}
+    for entry in rigid_args:
+        mesh, sep, bone = entry.partition("=")
+        if not sep or mesh not in names or bone not in hierarchy or mesh in rigid:
+            raise C.PipelineError(f"invalid --rigid {entry!r}; give each exact mesh and rig bone once")
+        rigid[mesh] = bone
+    for entry in ignored_args:
+        mesh, sep, group = entry.partition("=")
+        if not sep or mesh not in names or group not in names[mesh].vertex_groups or group in hierarchy:
+            raise C.PipelineError(f"invalid --ignore-weight-group {entry!r}; give an existing non-bone group")
+        ignored.setdefault(mesh, set()).add(group)
+    return rigid, ignored
+
+
 def main():
     args = C.parse_args(build_parser())
-    out = os.path.abspath(args.out)
+    out = os.path.abspath(args.out or args.verify_existing)
     if not out.lower().endswith(".fbx"):
-        raise C.PipelineError("--out must be an .fbx path: %s" % out)
+        raise C.PipelineError("expected an .fbx path: %s" % out)
+    if args.verify_existing and not os.path.isfile(out):
+        raise C.PipelineError("FBX to verify was not found: %s" % out)
+    if args.report:
+        report_path = os.path.normcase(os.path.realpath(args.report))
+        for asset in (out, bpy.data.filepath):
+            if asset and os.path.normcase(os.path.realpath(asset)) == report_path:
+                raise C.PipelineError("--report needs a separate path from the FBX and source blend")
     arm = C.get_armature(args)
     body = C.find_object(args.body_mesh, "MESH")
     face = C.get_face(args)
@@ -77,84 +146,73 @@ def main():
     for n in C.split_list(args.extra):
         ship.append(C.get_object(n, "MESH", "--extra mesh"))
     ship = list(dict.fromkeys(ship))
+    forbidden = {o.name for o in (body, face) if o is not None} if not args.include_body else set()
+    if forbidden.intersection(o.name for o in ship):
+        raise C.PipelineError("the selection includes a body or face mesh; use --include-body only for a full avatar")
     if not ship:
         raise C.PipelineError('nothing to export besides the armature: pass --garments "A|B", '
                               '--garment-prefix P, --include-body or --extra')
     C.ensure_object_mode()
 
-    bones = {b.name for b in arm.data.bones}
-    rep = {"fbx": out, "armature": arm.name, "shipped": {}, "warnings": []}
+    hierarchy = bone_parents(arm)
+    rigid, ignored = export_declarations(ship, hierarchy, args.rigid, args.ignore_weight_group)
+    arm_name = arm.name
+    rep = {"fbx": out, "armature": arm_name, "shipped": {}, "warnings": [],
+           "rigid": rigid, "ignored_weight_groups": {n: sorted(groups) for n, groups in ignored.items()},
+           "bones": len(hierarchy), "bone_parents": hierarchy}
+    source_weights = {}
     for o in ship:
-        gn = {g.index: g.name for g in o.vertex_groups}
-        weighted = set()
-        for v in o.data.vertices:
-            for g in v.groups:
-                if g.weight > 1e-6:
-                    weighted.add(gn.get(g.group, ""))
-        orphans = sorted(weighted - bones)
-        if orphans:
-            # verts weighted to a bone the rig lacks fall back to an ancestor in Unity
-            # (the "exploding fingers"/smeared-mesh failure)
-            rep["warnings"].append("%s: weighted vertex groups with no bone: %s" % (o.name, orphans[:20]))
-        mods = [m for m in o.modifiers if m.type == "ARMATURE"]
-        if not mods or any(m.object != arm for m in mods):
-            rep["warnings"].append("%s: not bound to '%s' by exactly one Armature modifier" % (o.name, arm.name))
+        rep["shipped"][o.name], source_weights[o.name] = mesh_snapshot(o, arm, ignored.get(o.name, ()))
         sk = o.data.shape_keys
         live = [k.name for k in sk.key_blocks[1:] if abs(k.value) > 1e-6] if sk else []
         if live:
             rep["warnings"].append("%s: shape keys left non-zero (preview values travel with the file): %s"
                                    % (o.name, live[:10]))
-        rep["shipped"][o.name] = {"verts": len(o.data.vertices),
-                                  "keys": len(sk.key_blocks) if sk else 0,
-                                  "vgroups": len(o.vertex_groups),
-                                  "materials": [m.name if m else None for m in o.data.materials]}
-    rep["bones"] = len(bones)
 
-    for o in bpy.data.objects:
-        o.select_set(False)
-    for o in [arm] + ship:
-        C.unhide(o)  # hidden objects can't be selected for export
-        o.select_set(True)
-        if not o.select_get():
-            raise C.PipelineError("could not select '%s' for export (is its collection excluded from the view layer?)"
-                                  % o.name)
-    bpy.context.view_layer.objects.active = arm
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    res = bpy.ops.export_scene.fbx(filepath=out, **FBX_SETTINGS)
-    if "FINISHED" not in res or not os.path.isfile(out):
-        raise C.PipelineError("FBX export did not finish (%s)" % res)
+    destination = Path(out)
+    if not args.verify_existing:
+        # Sibling staging preserves the meaning of relative texture references.
+        out = str(destination.with_name("." + uuid.uuid4().hex + ".candidate.fbx"))
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+        for o in [arm] + ship:
+            C.unhide(o)  # hidden objects can't be selected for export
+            o.select_set(True)
+            if not o.select_get():
+                raise C.PipelineError("could not select '%s' for export (is its collection excluded from the view layer?)"
+                                      % o.name)
+        bpy.context.view_layer.objects.active = arm
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        res = bpy.ops.export_scene.fbx(filepath=out, **FBX_SETTINGS)
+        if "FINISHED" not in res or not os.path.isfile(out):
+            raise C.PipelineError("FBX export did not finish (%s)" % res)
 
-    # --- verification pass: fresh scene, reimport, count everything --------------
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.import_scene.fbx(filepath=out)
+    bpy.ops.wm.read_homefile(use_factory_startup=True, load_ui=False, use_empty=True)
+    result = bpy.ops.import_scene.fbx(filepath=out)
+    if "FINISHED" not in result:
+        raise C.PipelineError(f"FBX re-import did not finish ({result})")
+    imported_arm = C.find_object(arm_name, "ARMATURE")
     got = {"meshes": {}, "armatures": {}}
-    for o in bpy.data.objects:
+    imported_weights = {}
+    for o in bpy.context.scene.objects:
         if o.type == "MESH":
-            got["meshes"][o.name] = {"verts": len(o.data.vertices),
-                                     "keys": len(o.data.shape_keys.key_blocks) if o.data.shape_keys else 0,
-                                     "vgroups": len(o.vertex_groups),
-                                     "materials": [m.name if m else None for m in o.data.materials]}
+            got["meshes"][o.name], imported_weights[o.name] = mesh_snapshot(o, imported_arm, ignored.get(o.name, ()))
         elif o.type == "ARMATURE":
-            got["armatures"][o.name] = {"bones": len(o.data.bones)}
+            got["armatures"][o.name] = {"bones": len(o.data.bones), "bone_parents": bone_parents(o)}
     rep["reimport"] = got
-    problems = []
-    if len(got["meshes"]) != len(ship):
-        problems.append("mesh count %d != shipped %d (missing: %s)" % (
-            len(got["meshes"]), len(ship), sorted(set(rep["shipped"]) - set(got["meshes"]))))
-    if len(got["armatures"]) != 1 or next(iter(got["armatures"].values()))["bones"] != len(bones):
-        problems.append("armature/bone count mismatch: %s vs %d bones" % (got["armatures"], len(bones)))
-    for name, info in rep["shipped"].items():
-        g = got["meshes"].get(name)
-        if g is not None and (g["verts"] != info["verts"] or g["keys"] != info["keys"]):
-            problems.append("%s: verts/keys %d/%d after re-import, %d/%d shipped"
-                            % (name, g["verts"], g["keys"], info["verts"], info["keys"]))
-    rep["verified"] = not problems
-    size = os.path.getsize(out)
-    rep["bytes"] = size
+    problems, weight_parity = compare_export(
+        rep["shipped"], source_weights, arm_name, hierarchy, got, imported_weights, forbidden, rigid=rigid,
+    )
+    rep.update(verified=not problems, weight_parity=weight_parity, problems=problems, bytes=os.path.getsize(out))
     if problems:
+        if args.report:
+            C.write_json(os.path.abspath(args.report), rep)
         C.emit_report(rep)
         raise C.PipelineError("re-import verification failed: " + "; ".join(problems))
-    C.finish(TOOL, rep, args, files=[out])
+    if not args.verify_existing:
+        from fit_provenance import promote
+        promote(out, destination)
+    C.finish(TOOL, rep, args, files=[str(destination)])
 
 
 if __name__ == "__main__":

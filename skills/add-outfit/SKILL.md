@@ -71,9 +71,15 @@ Ask where the result should live:
 python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" prep "<archive path or name substring>" --name ExampleOutfit
 ```
 
-Prep copies the download into the outfit library (`~/Documents/AvatarPipeline/outfits` unless
-configured), extracts it and picks the largest FBX. Use `--move` only when the user asks to move the original.
-Companions are always copied.
+Set `AVATAR_PIPELINE_LIBRARY` in your shell to choose a writable outfit library.
+Prep copies the download there (default `~/Documents/AvatarPipeline/outfits`),
+extracts it and picks the largest FBX. Use `--move` only when the user asks to move the original.
+Companions are always copied. For a two-package outfit, run prep for each piece
+with a distinct name, such as `ExampleTop` and `ExampleBottom`. Probe each
+FBX, graft the two pieces in sequence, then pass both original FBXs with
+repeatable `--vendor-fbx` flags to the paired layer audit. Follow the
+[two-package walkthrough](../../docs/when-it-fails.md#two-separately-bought-pieces)
+for the combined fit, export, and Unity preparation.
 Check the pick: vendors often ship one FBX per supported base. Choose the variant rigged
 to the user's base family when there is one. Inspect companion `.unitypackage` files
 (materials, textures, PhysBone presets) with
@@ -109,10 +115,15 @@ use the applicable staged weight tool below or reweight manually and save a sepa
 checkpoint. Show the resulting weight and pose checks. After a separate approval, run
 [export_fbx.py](../../tools/blender/fit/README.md) on the reviewed checkpoint.
 
-**One-shot automatic Blender fit.** This command fits, reweights and exports together.
+**One-shot automatic Blender fit.** This command fits, reweights and exports
+together. Add `--no-previews` to skip rendering. Excessive burial or deep
+crossings return an error and leave a diagnostic blend. Use the
+[clipping troubleshooting entry](../../docs/when-it-fails.md#automatic-fit-rejected)
+to measure the rest fit and choose a staged graft. Stop before Unity when the
+fit errors or the export re-import fails.
 
 ```powershell
-python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" run_blender ExampleOutfit "<outfit.fbx>" --style auto
+python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" run_blender ExampleOutfit "<fbx_path printed by prep>" --style auto
 ```
 
 **Graft flow**: run the tools in `tools/blender/fit/` in order, one checkpoint `.blend` per
@@ -144,7 +155,7 @@ audits after every step that moves geometry, and re-export from an older `.blend
   (`docs/playbooks/blender-fitting.md`, "Diagnose against the vendor's own fit"), not by
   tuning push-out.
 - In `pose_clip_audit`, check `achieved` (the pose reached its label) before trusting
-  `motion` and `max_stretch`; the numbers flag candidates, renders decide
+  `motion`, `triangle_intersections` and `max_stretch`; the numbers flag candidates, renders decide
   (`docs/playbooks/qa-and-verification.md`, "Strain screens").
 - For assets and previews cleared for AI review, open the renders and inspect them. Use clay
   for fit and shaded views for materials. Red body showing through cloth indicates clipping.
@@ -171,7 +182,7 @@ Then run the wiring, **either** headless (the project must not be open in Unity)
 python "${CLAUDE_PLUGIN_ROOT}/tools/run.py" run_unity ExampleOutfit "<project>"
 ```
 
-Add `--avatar-root "$avatarRoot"` if you need to override the saved root. Add `--graphics` for thumbnail capture.
+To change the saved root, correct `avatar_root_name` in `Library/AvatarPipeline/outfit_args.json` before wiring. An explicit `--avatar-root` must match it. Add `--graphics` for thumbnail capture.
 
 Without `--graphics` Unity runs `-nographics`: faster, but the upload thumbnail is skipped (a
 `WARN` line). Add `--graphics` when the avatar will be published for the first time. A first

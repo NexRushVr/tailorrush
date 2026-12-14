@@ -6,7 +6,7 @@
         -- --outfit-name <Name> --fbx <path-to-outfit.fbx> \\
            --base-blend <base.blend> --out-blend <path> --out-fbx <path> \\
            [--style auto] [--body-mesh Body] [--armature Armature] \\
-           [--face-mesh Face] [--no-orient-rotation]
+           [--face-mesh Face] [--no-orient-rotation] [--no-previews]
 
 Parses everything after the ``--`` separator (Blender's convention for
 forwarding args to the script), then delegates to
@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import traceback
+from pathlib import Path
+
+here = str(Path(__file__).resolve().parent)
+sys.path[:0] = [here, str(Path(here).parent)]
+import fit_help
 
 DONE_PREFIX = "[AVATAR_PIPELINE] DONE "
-ERROR_PREFIX = "[AVATAR_PIPELINE] ERROR: "
 
 
 def _argv_after_double_dash() -> list[str]:
@@ -34,15 +37,9 @@ def _argv_after_double_dash() -> list[str]:
     return []
 
 
-def _one_line(exc: BaseException) -> str:
-    # Operator failures carry multi-line messages; the sentinel must stay on
-    # one line for the launcher's line-based parser.
-    text = " | ".join(part.strip() for part in str(exc).splitlines() if part.strip())
-    return text or type(exc).__name__
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="outfit_pipeline_cli")
+    parser = fit_help.HelpArgumentParser(prog="outfit_pipeline_cli")
+    parser.tool = "run_blender"
     parser.add_argument("--outfit-name", required=True)
     parser.add_argument("--fbx", required=True, help="Outfit FBX path")
     parser.add_argument("--base-blend", required=True)
@@ -55,13 +52,15 @@ def main() -> int:
     parser.add_argument("--face-mesh", default="Face", help="Face mesh object name in the base")
     parser.add_argument("--no-orient-rotation", action="store_true",
                         help="Skip the -90X 'Y-up' flip heuristic (winged/floaty outfits)")
+    parser.add_argument("--no-previews", action="store_true",
+                        help="Skip all fit preview rendering")
+    parser.add_argument("--allow-burial", metavar="NAME=REASON", action="append", default=[],
+                        help="record a reviewed per-garment burial exception")
+    parser.add_argument("--collision-mesh", action="append", default=[])
+    parser.add_argument("--launch-token", help=argparse.SUPPRESS)
     args = parser.parse_args(_argv_after_double_dash())
 
-    # Make sibling outfit_pipeline.py importable - Blender's --python execs
-    # this file directly, so its dir isn't on sys.path automatically.
-    here = os.path.dirname(os.path.abspath(__file__))
-    if here not in sys.path:
-        sys.path.insert(0, here)
+    import bpy
 
     try:
         import outfit_pipeline as op  # noqa: WPS433
@@ -74,14 +73,21 @@ def main() -> int:
             style=args.style,
             body_mesh=args.body_mesh,
             armature=args.armature,
-            face_mesh=args.face_mesh,
+            face_mesh=args.face_mesh, collision_meshes=args.collision_mesh,
             orient_rotation=not args.no_orient_rotation,
+            previews=not args.no_previews,
+            allow_burial=args.allow_burial, launch_token=args.launch_token,
         )
     except Exception as exc:
-        print(f"{ERROR_PREFIX}{_one_line(exc)}", flush=True)
-        traceback.print_exc()
+        fit_help.emit_error("run_blender", exc, outfit=args.outfit_name,
+                            source=Path(args.out_blend).stem, report=getattr(exc, "audit", None),
+                            blender=bpy.app.version_string)
+        if not hasattr(exc, "anchor"):
+            traceback.print_exc()
         return 2
 
+    fit_help.record("run_blender", outfit=args.outfit_name,
+                    source=Path(args.out_blend).stem, report=result, blender=bpy.app.version_string)
     print(f"{DONE_PREFIX}{json.dumps(result, default=str)}", flush=True)
     return 0
 

@@ -20,6 +20,9 @@ Base choice: pass several --vendor-base candidates (flat and heeled variants, si
 bases); the tool picks the one on which the most VENDOR pieces sit within --seated-mm
 (10 mm) of the body. That criterion never looks at your port, so it cannot flatter it.
 When no candidate seats any piece, the outfit is reported as unmeasurable.
+For garment-only purchases pass --no-vendor-body. This reports the gap to your
+body and shape fidelity by matching vendor vertex order. Vendor body gap,
+deviation relative to vendor fit, and vendor-body bone buckets are unavailable.
 
 Known traps: head pieces (ears, hats) measure against the neck stump of a headless
 body, the same on both sides; footwear and leg pieces on a base that rests heeled need
@@ -36,6 +39,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as C  # noqa: E402
+from audit_shape_fidelity import shape_fidelity  # noqa: E402
 
 import bpy  # noqa: E402
 from mathutils.bvhtree import BVHTree  # noqa: E402
@@ -46,8 +50,11 @@ TOOL = "audit_vendor_baseline"
 def build_parser():
     p = C.make_parser(TOOL, __doc__)
     p.add_argument("--vendor-fbx", required=True, help="the vendor's outfit FBX (as purchased)")
-    p.add_argument("--vendor-base", action="append", default=[], required=True, metavar="FILE",
-                   help="vendor base body candidate: .blend or .fbx (repeatable; the best-seating one is used)")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--vendor-base", action="append", default=[], metavar="FILE",
+                      help="vendor base body candidate: .blend or .fbx (repeatable; the best-seating one is used)")
+    mode.add_argument("--no-vendor-body", action="store_true",
+                      help="measure shape fidelity and gap to your body when the vendor body is unavailable")
     p.add_argument("--vendor-body", help="body object name inside --vendor-base (default: --body-mesh, else "
                                          "the largest mesh)")
     C.add_garment_args(p, "default: every mesh except the body, face and --exclude")
@@ -149,7 +156,7 @@ def main():
 
     # snapshot our side before importing anything (names would collide)
     our_coords = {o.name: [o.matrix_world @ v.co for v in o.data.vertices] for o in ours}
-    our_dom = {o.name: C.dominant_groups(o) for o in ours}
+    our_dom = {} if args.no_vendor_body else {o.name: C.dominant_groups(o) for o in ours}
     with C.RestPose(arm):
         flat_tree = C.surface([body])[0]
         heel_tree = None
@@ -166,6 +173,35 @@ def main():
     def indices(n):
         step = max(1, n // max(1, args.sample))
         return range(0, n, step)
+
+    if args.no_vendor_body:
+        rep = {
+            "vendor_fbx": os.path.basename(args.vendor_fbx),
+            "vendor_base": None,
+            "base_candidates": [],
+            "mode": "no_vendor_body",
+            "unavailable": ["vendor body gap", "deviation from vendor fit", "vendor-body bone buckets"],
+            "pairs": [[o.name, C.norm_name(v.name)] for o, v in pairs],
+            "unmatched_ours": sorted(o.name for o in ours if o not in [p[0] for p in pairs]),
+            "pieces": {},
+        }
+        matches = {o.name: v.name for o, v in pairs}
+        print("@@@ NO VENDOR BODY: vendor gap, fit deviation and vendor-body buckets unavailable")
+        for o in ours:
+            oc = our_coords[o.name]
+            foot = o.name in footwear
+            gaps = sweep(oc, heel_tree if foot else flat_tree, indices(len(oc)))
+            med, p10 = (round(x, 1) for x in stats(gaps.values())) if gaps else (None, None)
+            shape = (shape_fidelity(oc, vend_coords[matches[o.name]])[0] if o.name in matches
+                     else {"error": "no unique vendor mesh match"})
+            rep["pieces"][o.name] = {"ours_median_mm": med, "ours_p10_mm": p10, "gap_samples": len(gaps),
+                                     "vendor_median_mm": None, "vendor_p10_mm": None, "dev_mm": None,
+                                     "shape_fidelity": shape, "heeled": foot}
+            print("  %s target gap (median/p10 mm): %s/%s; shape deviation (median mm): %s"
+                  % (o.name, med, p10, shape.get("median_mm", shape.get("error"))))
+        C.remove_objects(vend_objs)
+        C.finish(TOOL, rep, args)
+        return
 
     # ---- pick the vendor base: the one that seats the most vendor pieces ----------
     vbody_name = args.vendor_body or args.body_mesh

@@ -52,7 +52,17 @@ Use the same Blender and Unity setup and base files from [Start here](#start-her
 Clone the repository using the command in [Install](#install). Run every block
 below in **Windows PowerShell**, from the clone's top folder (the one containing
 `README.md` and `tools/run.py`). At the prompts, paste paths without surrounding quotes.
-Other agents such as Codex CLI can drive these same commands. Their workflows are untested.
+On one two-purchase trial, automatic fitting rejected both pieces. The
+[two-piece walkthrough](docs/when-it-fails.md#two-separately-bought-pieces)
+took the same purchases through prep, bone mapping, grafting and tightening.
+The combined fit passed the rest audit and FBX re-import check. The layer probe
+still flagged the waist and the deep bends showed contact and stretching.
+A 0.4.1 development build then attached that fit in a real Unity project copy with every bone
+bound and the toggles created. It also showed the [known issues](CHANGELOG.md).
+Materials, the upload build and the in-game fit still need your own checks. Use the
+[agent instructions](AGENTS.md) or [copy-and-paste prompts](docs/prompts.md) with any tool.
+
+Stuck at any stage? See [When TailorRush fails](docs/when-it-fails.md).
 
 ### Check your setup and create a profile
 
@@ -82,6 +92,8 @@ python -B tools/run.py profiles init "$profileName" @profileArgs
 if ($LASTEXITCODE -ne 0) { throw 'Profile creation failed. Check the name and paths.' }
 ```
 
+Activate and check the Unity-enabled profile.
+
 ```powershell
 python -B tools/run.py profiles use "$profileName"
 if ($LASTEXITCODE -ne 0) { throw 'Could not activate the profile.' }
@@ -91,10 +103,33 @@ python -B tools/run.py profiles show
 python -B tools/run.py doctor
 ```
 
+For a Blender-only setup, use this complete block instead of the Unity blocks.
+
+```powershell
+$profileName = Read-Host 'Short name for this base avatar'
+$baseBlend = Read-Host 'Full path to the base blend file'
+$bodyMesh = Read-Host 'Body mesh object name'
+$armature = Read-Host 'Armature object name'
+$faceMesh = Read-Host 'Face mesh name or Enter for none'
+python -B tools/run.py profiles init "$profileName" --base-blend "$baseBlend" `
+    --body-mesh "$bodyMesh" --armature "$armature" "--face-mesh=$faceMesh"
+if ($LASTEXITCODE) { throw 'Profile creation failed' }
+python -B tools/run.py profiles use "$profileName"
+if ($LASTEXITCODE -ne 0) { throw 'Could not activate the profile.' }
+python -B tools/run.py profiles validate
+if ($LASTEXITCODE -ne 0) { throw 'Profile validation failed.' }
+python -B tools/run.py profiles show
+python -B tools/run.py doctor
+```
+
+Unity checks such as `vpm_vrcfury` show INFO (skipped) until Unity is configured.
+Use `run_blender` or `pipeline --skip-unity`. Create a separate Unity-enabled
+profile using the first block before preparing a project.
+
 For a combined body and head, pressing Enter omits `--face-mesh`. The first automatic fit
 works without a separate face mesh.
 
-Confirm that the active profile, base project and scene shown by profiles show match the ones
+For a Unity-enabled profile, confirm that the active profile, base project and scene shown by profiles show match the ones
 you intend to fit. Look for `OK` from validation, `0 FAIL` from the doctor and `vpm_vrcfury` PASS.
 If VRCFury is missing under **Manage Project**, add its package repository
 (`https://vcc.vrcfury.com`) to VCC or ALCOM, install VRCFury in the base project, then rerun `doctor`.
@@ -124,6 +159,7 @@ python -B tools/run.py prep "$outfitFile" --name ExampleOutfit --companion "$mat
 Unity prep skips packages with bundled shader installs. See [how to strip them](docs/playbooks/acquire-and-import.md#avatar-packages-that-bundle-a-shader-install).
 Use the automatic Blender fit below for a simple fitted garment. For outfits that need the
 vendor's bones or weights preserved, follow the [graft workflow](tools/blender/fit/README.md).
+For two purchases, follow the [combined fit walkthrough](docs/when-it-fails.md#two-separately-bought-pieces).
 
 ```powershell
 python -B tools/run.py pipeline --name ExampleOutfit --skip-prep --skip-unity
@@ -132,7 +168,9 @@ python -B tools/run.py pipeline --name ExampleOutfit --skip-prep --skip-unity
 Look for `ok = True` and the output paths `out_blend` and `out_fbx`. If `fit_unchanged` or
 `single_bone_meshes` lists any meshes, stop before wiring and investigate the fit. Check the
 renders in `previews/ExampleOutfit` beside the FBX for skin poking through or distorted cloth.
-A successful export can carry clipping warnings. The [Blender guide](tools/blender/README.md)
+A successful export can carry clipping warnings. Review them before wiring. If the tool
+rejects the fit, open the [automatic fit troubleshooting entry](docs/when-it-fails.md#automatic-fit-rejected).
+The [Blender guide](tools/blender/README.md)
 covers automatic fit, grafting and hand fitting.
 
 ### Wire a project copy and review it
@@ -147,6 +185,8 @@ python -B tools/run.py pipeline --name ExampleOutfit --skip-prep --skip-blender 
 python -B tools/run.py state status
 ```
 
+`--skip-blender` requires the latest verified automatic FBX, unchanged vendor and base files and the same profile settings. Pass a
+separately verified staged FBX directly to `unity_runner` as shown in the walkthrough.
 Look for `ok = True`, the `unity_project` path, and `unity_wired` in the status list.
 Supply a 1200 × 900 RGB PNG for Builder, or run
 `python -B tools/run.py run_unity ExampleOutfit "<project>" --graphics` with the copy closed to
@@ -196,7 +236,7 @@ review the previews locally and share only reports that contain no restricted ma
   to move that one download after prep succeeds, then run the pipeline with `--skip-prep`.
   Prep always copies selected companions. The old `--no-move` flag is still accepted.
 - **Fitted Blender files.** Find `out_blend` and `out_fbx` in the result. These go to the profile's
-  Blender output folder, beside the base file by default. A rerun can replace the fitted files and previews for the same outfit.
+  Blender output folder, beside the base file by default. Use a fresh outfit name for a new fit. Existing blends and FBXs are protected. A failed attempt invalidates automatic reuse even if the prior file remains.
   The fitting tools reject an output path that points to the base `.blend`.
 - **Unity project copies.** By default, TailorRush wires the fitted outfit in a separate
   copy of your Unity base project. `--force` deletes a recognized clone and rebuilds it from
@@ -222,7 +262,11 @@ were using an agent, give it the outfit name and the paths to the files you kept
 | The outfit is already in the library | Reuse the same `--name` with `--skip-prep`. Add `--skip-unity` to stop for another fit review. |
 | You have a fitted FBX in the expected output folder | Use `--skip-prep --skip-blender` with the same `--name` to start at Unity. |
 | The Unity clone was prepared before wiring stopped | Close that project in Unity. Rerun `python -B tools/run.py run_unity ExampleOutfit "<project>"` with the clone's path. |
-| The fit needs work | Open a saved `.blend` checkpoint. Save the hand fit as a new checkpoint and [export and verify it](tools/blender/fit/README.md). Export over the exact `out_fbx` path printed by the pipeline, or pass the reviewed FBX explicitly to `unity_runner` and then run `run_unity`. |
+| The fit needs work | Open a saved `.blend` checkpoint. Save the hand fit as a new checkpoint and [export and verify it](tools/blender/fit/README.md). Use a fresh named export such as `ExampleOutfit_03.fbx`. Pass the reviewed FBX explicitly to `unity_runner` and then run `run_unity`. |
+
+**Upgrading from 0.4.0.** Old exports and prepared arguments lack verification records.
+Run prep and the automatic fit again with fresh outputs, then prepare the Unity copy.
+Alternatively, verify a separate staged export and prepare the copy with that FBX using `unity_runner`.
 
 If the clone already has `Library/AvatarPipeline/outfit_args.json`, edit its `avatar_root_name`
 to correct the target before running `run_unity`. After the standalone command prints
@@ -327,6 +371,7 @@ Ask in plain language; Claude picks the skill.
 | `setup` | "set up TailorRush", "run the doctor", "add a profile for my new base" |
 | `import-avatar` | "import this avatar I bought", "make a project for these unitypackages" |
 | `add-outfit` | "add this outfit to my avatar", "fit the dress in Downloads" |
+| `fix-fit` | "the fit floats", "it clips when I sit", "help with this fit error" |
 | `material-variants` | "make a red colorway", "make a lighter variant", "compare these materials" |
 | `upload` | "check this avatar before I publish it privately" |
 | `unlock-mats` | "my material edits do nothing", before any Poiyomi work |

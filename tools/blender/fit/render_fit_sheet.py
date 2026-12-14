@@ -82,6 +82,8 @@ def main():
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
     tag = args.tag or (os.path.splitext(os.path.basename(bpy.data.filepath))[0] or "fit")
+    if os.path.basename(tag) != tag or ":" in tag:
+        raise C.PipelineError("--tag must be a filename prefix, not a path")
     body = C.get_body(args)
     face = C.get_face(args)
     arm = C.find_object(args.armature, "ARMATURE")
@@ -143,7 +145,8 @@ def main():
         scene.render.resolution_x, scene.render.resolution_y = res
         C.aim_camera(cam, target, yaw_deg, dist)
         scene.render.filepath = os.path.join(out_dir, "%s_%s.png" % (tag, name))
-        bpy.ops.render.render(write_still=True)
+        with C.preview(scene):
+            bpy.ops.render.render(write_still=True)
         return scene.render.filepath
 
     D = H * 2.35

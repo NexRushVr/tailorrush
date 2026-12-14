@@ -167,6 +167,8 @@ def main():
     v_meshes = [o for o in new if o.type == "MESH"]
     if not v_meshes:
         raise C.PipelineError("the FBX imported no mesh objects: %s" % fbx)
+    if len(v_arms) > 1:
+        raise C.PipelineError("multiple armatures in vendor FBX, export one rig per file before grafting")
     if not v_arms:
         rep["note"] = "no vendor armature: meshes bind by vertex-group name only (unrigged pieces: rig_static_pieces.py)"
     unknown_rigid = sorted(RIGID_HIPS - {m.name.strip() for m in v_meshes})

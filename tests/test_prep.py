@@ -242,5 +242,19 @@ class TestSevenZip(_PrepFixture):
         self.assertIn("7-Zip", str(ctx.exception))
 
 
+class TestVendorPermissions(HermeticTestCase):
+    def test_vendor_defaults_permission_warning_is_actionable(self):
+        from helpers import captured_stdout
+        from orchestrator import vendor_lib
+
+        self.patch("orchestrator.vendor_lib._ensure_storage", side_effect=PermissionError("access denied"))
+        with captured_stdout() as out:
+            self.assertIsNone(vendor_lib.ensure_defaults_file())
+            self.assertIn(vendor_lib.DEFAULTS_NAME, vendor_lib.load_all())
+        for name in ("folder permissions", "AVATAR_PIPELINE_HOME", "AVATAR_PIPELINE_LIBRARY"):
+            self.assertIn(name, out.getvalue())
+
+
+
 if __name__ == "__main__":
     unittest.main()

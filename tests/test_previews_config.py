@@ -115,6 +115,34 @@ class TestAnglePresets(_BlenderModuleCase):
                              f"duplicate view names in preset {preset!r}")
 
 
+class TestAutomaticFitChecks(_BlenderModuleCase):
+    def test_clipping_verdict_uses_unrounded_counts_per_garment(self):
+        borderline = {"mesh_name": "Top", "status": "measured", "inside_count": 10000,
+                      "total_verts": 100000, "deepest_mm": 2, "triangle_intersections": 0,
+                      "confirmed_deep_vertices": 0, "mixed_ray_votes": 0}
+        self.mod.enforce_clipping_verdict([borderline], "fit.blend")
+        over = {**borderline, "inside_count": 10001}
+        with self.assertRaisesRegex(RuntimeError, r"Top has 10001/100000.*10\.0010%.*staged graft"):
+            self.mod.enforce_clipping_verdict([borderline, over], "fit.blend")
+
+    def test_missing_shape_key_warning_names_only_the_removed_key(self):
+        from types import SimpleNamespace
+        mesh = SimpleNamespace(name="Top", data=SimpleNamespace(shape_keys=SimpleNamespace(
+            key_blocks=[SimpleNamespace(name="Basis"), SimpleNamespace(name="Loose")])))
+        warnings = []
+        with captured_stdout() as output:
+            self.mod._warn_missing_shape_keys(mesh, {"Loose", "Tuck"}, warnings)
+        self.assertIn("Top: Tuck", output.getvalue())
+        self.assertNotIn("Loose", output.getvalue())
+        self.assertEqual(len(warnings), 1)
+
+    def test_unknown_preset_raises_before_creating_output(self):
+        dest = self.tmp / "preview"
+        with self.assertRaisesRegex(ValueError, "unknown preview angle preset"):
+            self.mod.render_previews(str(dest), [], preset="unknown")
+        self.assertFalse(dest.exists())
+
+
 class TestBlenderPreviewsFallback(_BlenderModuleCase):
     def test_hardcoded_matches_orchestrator_defaults(self):
         # The Blender-side fallback dict must stay identical to the

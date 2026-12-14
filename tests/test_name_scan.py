@@ -8,7 +8,11 @@ Run:  python -m unittest discover -s tests -p test_name_scan.py -v   (from the r
 """
 from __future__ import annotations
 
+import io
 import os
+import sys
+import tarfile
+from unittest.mock import patch
 import unittest
 
 from helpers import HermeticTestCase, REPO_ROOT, load_module_from_path, run_cli, write
@@ -39,6 +43,31 @@ class NameScanCase(HermeticTestCase):
 
     def flagged(self, text: str) -> list[str]:
         return [label for _n, label in name_scan.scan_text(text)]
+
+
+class TestReleaseCache(NameScanCase):
+    def test_standalone_export_catches_cache_directory_and_bytecode(self):
+        root = self.tmp / "export"
+        write(root / "tools" / "__pycache__" / "module.cpython-311.pyc", data=b"\0cache")
+        write(root / "other.PYO", data=b"\0cache")
+        self.assertEqual(name_scan.scan([root], []), 2)
+
+    @unittest.skipUnless((REPO_ROOT / "tools/dev/export_public.py").is_file(), "private exporter")
+    def test_export_rejects_caches_in_the_target_and_tracked_archive(self):
+        with patch.dict(sys.modules, {"name_scan": name_scan}):
+            exporter = load_module_from_path(REPO_ROOT / "tools/dev/export_public.py", "review_export")
+        target = self.tmp / "target"
+        write(target / "tools" / "__pycache__" / "one.pyc", data=b"\0cache")
+        with self.assertRaisesRegex(exporter.ExportError, "cache"):
+            list(exporter.replacement_entries(target))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            item = tarfile.TarInfo("tools/__pycache__/module.pyc")
+            archive.addfile(item, io.BytesIO())
+        data.seek(0)
+        with tarfile.open(fileobj=data) as archive:
+            with self.assertRaisesRegex(exporter.ExportError, "Unsupported archive entry"):
+                list(exporter.archive_members(archive))
 
 
 class TestLocalTerms(NameScanCase):

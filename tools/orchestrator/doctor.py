@@ -111,15 +111,15 @@ def _check_home() -> Check:
         probe.unlink()
     except OSError as e:
         return Check("home", FAIL, f"cannot write to {home}: {e}",
-                     f"set {_config.HOME_ENV} to a writable folder")
+                     f"check folder permissions for the account running TailorRush and try from a normal "
+                     f"PowerShell window if a sandbox blocks writes. Set {_config.HOME_ENV} to a "
+                     "writable folder if needed.")
     return Check("home", PASS, f"{home} is writable")
 
 
 def _check_profile(profile_name: str | None) -> tuple["profiles.Profile | None", Check]:
     run_py = run_py_command()
-    init_hint = (f"{run_py} profiles init <Name> --base-blend <file.blend> "
-                 "--unity-base-project <project> --unity-scene Assets/<...>.unity "
-                 "--projects-root <folder>")
+    init_hint = f"{run_py} profiles init <Name> --base-blend <file.blend>"
     name = profile_name or profiles.active_profile_name()
     if not name:
         available = profiles.list_profiles()
@@ -349,14 +349,18 @@ def _check_vpm(profile: "profiles.Profile") -> list[Check]:
     return out
 
 
-def _check_tools() -> list[Check]:
+def _check_tools(*, unity: bool = True) -> list[Check]:
     out = []
-    vrc_get = _favorites.find_vrc_get()
-    if vrc_get:
-        out.append(Check("vrc_get", PASS, str(vrc_get)))
+    if unity:
+        vrc_get = _favorites.find_vrc_get()
+        if vrc_get:
+            out.append(Check("vrc_get", PASS, str(vrc_get)))
+        else:
+            out.append(Check("vrc_get", WARN, "vrc-get not found (used to install favorite VPM packages)",
+                             _favorites.INSTALL_HINT))
     else:
-        out.append(Check("vrc_get", WARN, "vrc-get not found (used to install favorite VPM packages)",
-                         _favorites.INSTALL_HINT))
+        out.append(Check("vrc_get", INFO, "skipped: Unity project is unset for this profile",
+                         "configure a Unity project to check VPM tools"))
     seven_zip = _prep.find_seven_zip()
     if seven_zip:
         out.append(Check("seven_zip", PASS, str(seven_zip)))
@@ -425,7 +429,7 @@ def find_mcp_servers() -> dict:
     return result
 
 
-def _check_mcp() -> list[Check]:
+def _check_mcp(*, unity: bool = True) -> list[Check]:
     found = find_mcp_servers()
     out = []
     optional = "optional - the CLI path works without MCP: "
@@ -441,6 +445,10 @@ def _check_mcp() -> list[Check]:
     )
     nothing_found = not found["unity"] and not found["blender"]
     for cid, key, label, action in specs:
+        if key == "unity" and not unity:
+            out.append(Check(cid, INFO, "skipped: Unity project is unset for this profile",
+                             "configure a Unity project to check its optional MCP server"))
+            continue
         names = sorted({lbl.rsplit(" (", 1)[0] for lbl in found[key]})
         if key == "blender" and len(names) > 1:
             out.append(Check(cid, WARN, f"several Blender MCP servers registered: {', '.join(found[key])}",
@@ -479,15 +487,18 @@ def run_checks(profile_name: str | None = None) -> dict:
     checks.append(blender_check)
     checks.extend(_check_addons(version_xy))
 
-    if profile is not None:
+    blender_only = profile is not None and profile.unity_base_project is None
+    if profile is not None and not blender_only:
         checks.append(_check_unity(profile))
         checks.extend(_check_vpm(profile))
     else:
+        reason = "Unity project is unset for this profile" if blender_only else "no usable profile"
         for cid in ("unity", "vpm_vrchat_avatars", "vpm_vrcfury"):
-            checks.append(Check(cid, INFO, "skipped: no usable profile", "fix the profile check first"))
+            hint = "set unity_base_project to enable Unity checks" if blender_only else "fix the profile check first"
+            checks.append(Check(cid, INFO, f"skipped: {reason}", hint))
 
-    checks.extend(_check_tools())
-    checks.extend(_check_mcp())
+    checks.extend(_check_tools(unity=not blender_only))
+    checks.extend(_check_mcp(unity=not blender_only))
 
     summary = {s: sum(1 for c in checks if c.status == s) for s in STATUSES}
     report_paths = {"home": str(_config.home_dir())}

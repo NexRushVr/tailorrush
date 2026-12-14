@@ -41,6 +41,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/unity-compile-chec
 | Poiyomi Toon (free, optional) | missing-shader repair, UV Tile Discard |
 | A graphics device (Unity without `-nographics`) | thumbnails, look sheets |
 
+## Outfit import and wiring choices
+
+`OutfitImporter` uses the model's Unity skin-weight import settings. With
+the usual **Standard (4 Bones)** setting, Unity limits imported vertices to
+four influences. If the verified FBX needs more, select the imported FBX in
+Unity, open its **Rig** import settings, choose **Skin Weights > Custom**,
+and set **Max Bones/Vertex** to the smallest cap that preserves the intended
+deformation. Use 16 if the garment needs up to 16. A higher cap retains more
+weights but can increase skinning work and memory use. Check the target
+platform and Quality settings, then compare baked deformation in motion.
+
+`RunFromArgs` attaches the outfit and creates toggles. Exclusive replacement
+of the default outfit, per-outfit hair overrides and rules that hide a body
+layer while this outfit is active require authoring in the Unity project.
+Turning off other outfit defaults only changes their initial state.
+
 ## Conventions
 
 **Console sentinel.** Every batch entry point and every MCP-safe menu item below ends

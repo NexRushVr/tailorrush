@@ -152,7 +152,17 @@ def blender_out_fbx(outfit_name: str, profile: "_profiles.Profile | None" = None
 
 def unity_projects_root(profile: "_profiles.Profile | None" = None) -> Path:
     """Clone destination root: ``AVATAR_PIPELINE_PROJECTS_ROOT`` > profile."""
-    return _env_path(PROJECTS_ROOT_ENV) or _profile(profile).unity_projects_root
+    override = _env_path(PROJECTS_ROOT_ENV)
+    if override is not None:
+        return override
+    p = _profile(profile)
+    root = p.unity_projects_root
+    if root is None:
+        raise _profiles.ProfileError(
+            f"Unity clone destination is unset for {p.name!r}. Set unity_projects_root in "
+            f"{_profiles.profile_path(p.name)} or set {PROJECTS_ROOT_ENV}."
+        )
+    return root
 
 
 def unity_project_for(outfit_name: str, profile: "_profiles.Profile | None" = None) -> Path:
@@ -177,7 +187,7 @@ def manifest_dir(unity_project: Path | None = None) -> Path:
     Defaults to the active profile's base project (read-only use); pipeline
     runs pass the project they wired so the base is never written to.
     """
-    project = unity_project or _profiles.get_active_profile().unity_base_project
+    project = unity_project or _profiles.get_active_profile().require_unity(scene=False)
     return Path(project) / MANIFEST_DIR_RELATIVE
 
 
@@ -246,15 +256,16 @@ def __getattr__(name: str):  # PEP 562
         if name == "BLENDER_OUTPUT_DIR":
             return profile.output_dir
         if name == "UNITY_BASE_PROJECT":
-            return profile.unity_base_project
+            return profile.require_unity(scene=False)
         if name == "UNITY_PROJECTS_ROOT":
             return unity_projects_root(profile)
         if name == "UNITY_MAIN_SCENE":
+            profile.require_unity()
             return profile.unity_main_scene
         if name == "PHYSBONE_REFERENCE_SCENE":
             return profile.physbone_reference_scene
         if name == "MANIFEST_DIR":
-            return profile.unity_base_project / MANIFEST_DIR_RELATIVE
+            return profile.require_unity(scene=False) / MANIFEST_DIR_RELATIVE
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

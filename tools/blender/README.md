@@ -15,7 +15,7 @@ connection) and reports through the repo's console sentinel.
 | `probes/probe_base_bones.py` | Sorted bone names of the open .blend (all armatures or one). |
 | `probes/probe_fbx_flags.py` | Tries 10 FBX import flag combinations on an FBX that fails to import. |
 | `probes/probe_fbx_in_base.py` | Imports an FBX inside the base .blend with name-collision workarounds. |
-| `probes/probe_bone_alignment.py` | "Will this vendor rig align with my base?" Shared-bone offsets, the median translation the pipeline would apply, a two-anchor scale solve. |
+| `probes/probe_bone_alignment.py` | "Will this vendor rig align with my base?" Exact-name offsets, humanoid alias matches and a scale estimate from available torso or limb anchors. |
 | `fit/` | The per-outfit graft flow that keeps vendor geometry and weights, plus the audits that compare a port with the vendor's own fit, conform to a reshaped body, layer, weight-rebind and duplicate-shell tools. Manual: [fit/README.md](fit/README.md). |
 | `motion/` | Audits of PhysBone motion studies captured in Unity. Manual: [motion/README.md](motion/README.md). |
 
@@ -110,7 +110,9 @@ Full automatic fit:
     --body-mesh "Body" --armature "Armature"
 ```
 
-Checkpoint graft only (with an FBX of the checkpoint for Unity):
+Checkpoint graft only. Its optional FBX is **unverified**. Check it separately
+with `export_fbx.py --verify-existing` against the checkpoint before using it
+in Unity. Use fresh names for every output.
 
 ```powershell
 & $blender --background "$baseBlend" --python "tools/blender/checkpoint_pipeline.py" -- `
@@ -160,6 +162,8 @@ Probes (add `--out "<report.json>"` to write the report to disk):
 | `--style` | both pipelines | `auto` (from outfit-name keywords), `default`, `preserve_shape`, `tight` or `loose`. Only affects the elastic fit and the fit-to-body offset. |
 | `--body-mesh`, `--armature`, `--face-mesh` | all | Object names in your base (defaults `Body`, `Armature`, `Face`). |
 | `--no-orient-rotation` | both pipelines | Disable the "outfit is Y-up, rotate -90X" heuristic (see limitations). |
+| `--no-previews` | automatic fit and checkpoint automatic variant | Skip all preview renders. The orchestrator's `run_blender` and `pipeline` commands accept it too. |
+| `--allow-burial "Mesh=Reason"` | automatic fit and checkpoint automatic variant | Record an intentional overlap for one measured garment. Repeat for each reviewed exception. `run_blender` accepts it too. |
 
 ## What the pipelines do
 
@@ -170,16 +174,18 @@ Full automatic fit (`run_pipeline`):
    animation or custom properties; retried once on the importer's "Context
    missing active object" flake) and apply transforms on the imported meshes.
 3. Align: translate the outfit by the per-axis median offset between bones
-   present on both rigs (vendor rigs are often a few cm higher or lower). A
-   mesh-only FBX aligns from the centroids of vertices weighted to each bone,
-   then from bounding-box centres (unreliable).
+   present by exact name on both rigs. Parented meshes inherit the rig translation.
+   The pipeline checks the measured world-space delta of every vertex within 0.1 mm
+   and stops on a mismatch. A mesh-only FBX aligns from vertex-group centers,
+   then from bounding-box centers (less reliable).
 4. Orient: rotate -90X if the outfit looks Y-up, rescale cm/tiny units,
    recentre if it is more than 0.5 m off.
 5. Elastic Clothing Fit per mesh (`efit_passes` passes; rigid props such as
    heels, glasses, halos, wings, horns are skipped). Each mesh's largest vertex
    move is measured: the operator has reported success in background Blender
    while leaving real garments byte-identical, so an unmoved mesh prints a WARN
-   and is listed in `fit_unchanged`.
+   and is listed in `fit_unchanged`. The automatic fit prints lost
+   authored shape key names. Use the checkpoint graft to retain them.
 6. Parent to your armature (`keep_transform`, exactly one Armature modifier).
 7. Clear the vendor's vertex groups and transfer weights from your body, one
    mesh at a time: Robust Weight Transfer (surface inpaint, then point inpaint
@@ -191,10 +197,19 @@ Full automatic fit (`run_pipeline`):
 9. Fit-to-body: push cloth vertices that sit inside the body out to the body
    surface plus an offset, then lift cloth over sharp body features. Belts,
    straps, garters, cuffs, chokers and chains are skipped (a pushed rigid band
-   floats like a hoop).
-10. Clipping check (vertices inside the body, per mesh).
-11. Export the armature and the outfit meshes only (never the body).
-12. Render previews next to the FBX.
+   floats like a hoop). Average and maximum movement describe the same set
+   of moved vertices, using net world-space displacement after both passes.
+10. Check every garment, including rigid pieces, against evaluated body and face.
+    REJECT above 10% confirmed burial over 0.75 mm, or for crossings with both
+    eight or more vertices and at least 0.5% of the garment confirmed over 3 mm
+    deep. Smaller deep pockets and materially ambiguous signs require REVIEW.
+    Open parts share a seam check. Closed components count as a union, even within one mesh.
+    PASS can carry crossing warnings. Inspect the diagnostic blend and
+    [rest views](../../docs/when-it-fails.md#automatic-fit-rejected).
+    Set `AVATAR_PIPELINE_CPU_RENDER=1` for headless CPU previews if needed.
+11. Export the armature and outfit meshes.
+12. Render previews next to the FBX. `--no-previews` skips this step.
+    An unknown `blender.previews.angle_preset` stops the automatic fit.
 
 Checkpoint graft (`run_checkpoint`): steps 1-4, then graft every vendor bone
 your armature lacks (at its aligned rest transform, parented to its nearest
@@ -328,17 +343,21 @@ Console utilities not called by the pipelines:
   `side` preview; rerun with `--no-orient-rotation` (after import most outfits
   are already upright). The "tiny, scale x100" rule can blow up an
   accessory-only FBX.
-- **Clipping numbers are for ranking.** A posed body against rest-pose cloth can
-  over-report. Check skirts that enclose the legs with the `clip_body_*` renders.
+- **The rest clipping check triggers manual review.** It measures depth against the
+  evaluated body and uses ray crossings for the sign. Open body seams can give mixed
+  votes. It also reports actual triangle crossings. Compare the rest geometry, shape
+  keys and `clip_body_*` or staged renders before changing the fit.
+  [Automatic fit troubleshooting](../../docs/when-it-fails.md#automatic-fit-rejected)
 - **Weight transfer drops vendor-only chains** (skirt, tail, chest bones). Use
   the checkpoint graft when those must keep moving.
 - **Graft matching is exact-name.** If the vendor names a bone differently from
   your base (`VendorChest_L` vs `ChestSecondary_L` are fictional examples), a graft can
   keep the unused name. Substitute the exact names from your rigs and rename or reweight
   those groups, and re-parent decorations under your driven bones.
-- **Alignment is translation-only** and assumes similar proportions. Run
-  `probe_bone_alignment.py` first; a large offset spread means the outfit needs
-  manual work.
+- **Automatic alignment is translation-only** and assumes similar proportions.
+  Run `probe_bone_alignment.py` first. Its pose-independent scale estimate
+  prefers Hips and Head and falls back to matching torso or limb spans.
+  The report lists the actual bones and lengths used. The estimate is diagnostic.
 - **Heels:** nothing adjusts feet for heels. Bases usually ship a foot-angle
   shape key that the Unity side toggles.
 - **Import flake:** "Context missing active object" is retried once; if it

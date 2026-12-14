@@ -54,6 +54,30 @@ def extents(pts):
     return [C.mm(max(p[k] for p in pts) - min(p[k] for p in pts)) for k in range(3)]
 
 
+def shape_fidelity(mine, ven, rigid_mm=1.0):
+    """Report shape change when both meshes retain vendor vertex order."""
+    if len(ven) != len(mine):
+        return {"error": "vertex count differs (vendor %d, ours %d): topology changed"
+                         % (len(ven), len(mine))}, []
+    if not ven:
+        return {"error": "empty mesh on both sides"}, []
+    off = Vector(tuple(C.median([m[k] - w[k] for m, w in zip(mine, ven)]) for k in range(3)))
+    per = [((m - off) - w).length * 1000.0 for m, w in zip(mine, ven)]
+    d = sorted(per)
+    ve, oe = extents(ven), extents(mine)
+    flags = []
+    med = C.pctl(d, 0.5)
+    if med > rigid_mm:
+        flags.append("RESHAPED")
+    if abs(oe[2] - ve[2]) > 10 and abs(oe[0] - ve[0]) < 5 and abs(oe[1] - ve[1]) < 5:
+        flags.append("Z-STRETCH %+.0fmm" % (oe[2] - ve[2]))
+        if ve[2] > 900:
+            flags.append("full-body piece: check toe/foot buckets before believing it")
+    return {"median_mm": round(med, 1), "p90_mm": round(C.pctl(d, 0.9), 1),
+            "max_mm": round(d[-1], 1), "stance_offset_mm": [C.mm(c) for c in off],
+            "vendor_extent_mm": ve, "ours_extent_mm": oe, "flags": flags}, per
+
+
 def main():
     args = C.parse_args(build_parser())
     body = C.get_body(args)
@@ -72,36 +96,22 @@ def main():
     for o, v in pairs:
         mine, dom = snap[o.name]
         ven = [v.matrix_world @ x.co for x in v.data.vertices]
-        if len(ven) != len(mine):
-            rep["pieces"][o.name] = {"error": "vertex count differs (vendor %d, ours %d): topology changed"
-                                              % (len(ven), len(mine))}
+        metrics, per = shape_fidelity(mine, ven, args.rigid_mm)
+        rep["pieces"][o.name] = metrics
+        if not per:
             continue
-        if not ven:
-            rep["pieces"][o.name] = {"error": "empty mesh on both sides"}
-            continue
-        off = Vector(tuple(C.median([m[k] - w[k] for m, w in zip(mine, ven)]) for k in range(3)))
-        per = [((m - off) - w).length * 1000.0 for m, w in zip(mine, ven)]
-        d = sorted(per)
-        ve, oe = extents(ven), extents(mine)
-        flags = []
-        med = C.pctl(d, 0.5)
-        if med > args.rigid_mm:
-            flags.append("RESHAPED")
-        if abs(oe[2] - ve[2]) > 10 and abs(oe[0] - ve[0]) < 5 and abs(oe[1] - ve[1]) < 5:
-            flags.append("Z-STRETCH %+.0fmm" % (oe[2] - ve[2]))
-            if ve[2] > 900:
-                flags.append("full-body piece: check toe/foot buckets before believing it")
         buckets = {}
         for i, x in enumerate(per):
             buckets.setdefault(dom[i], []).append(x)
-        rows = sorted(([n, len(xs), round(C.median(xs), 1)] for n, xs in buckets.items()
-                       if len(xs) >= args.bucket_min), key=lambda r: -r[2])[:args.buckets]
-        rep["pieces"][o.name] = {"median_mm": round(med, 1), "p90_mm": round(C.pctl(d, 0.9), 1),
-                                 "max_mm": round(d[-1], 1), "stance_offset_mm": [C.mm(c) for c in off],
-                                 "vendor_extent_mm": ve, "ours_extent_mm": oe, "flags": flags, "buckets": rows}
+        metrics["buckets"] = sorted(
+            ([n, len(xs), round(C.median(xs), 1)] for n, xs in buckets.items()
+             if len(xs) >= args.bucket_min), key=lambda r: -r[2])[:args.buckets]
+        med = C.pctl(sorted(per), 0.5)
+        ve, oe = metrics["vendor_extent_mm"], metrics["ours_extent_mm"]
         meds.append(med)
         print("%-36s %7.1f %7.1f %7.1f | %5.0fx%4.0fx%4.0f    %5.0fx%4.0fx%4.0f  %s"
-              % (o.name[:36], med, C.pctl(d, 0.9), d[-1], ve[0], ve[1], ve[2], oe[0], oe[1], oe[2], " ".join(flags)))
+              % (o.name[:36], med, metrics["p90_mm"], metrics["max_mm"], ve[0], ve[1], ve[2],
+            oe[0], oe[1], oe[2], " ".join(metrics["flags"])))
     if meds:
         rigid = sum(1 for m in meds if m <= args.rigid_mm)
         spread = max(meds) - min(meds)

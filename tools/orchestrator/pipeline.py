@@ -28,6 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from fit_help import emit_error
+from fit_provenance import reuse_problem
+
 from . import paths
 from . import prep as _prep
 from . import profiles
@@ -77,6 +80,8 @@ def run(
     skip_blender: bool = False,
     skip_unity: bool = False,
     style: str = "auto",
+    previews: bool = True,
+    allow_burial: tuple[str, ...] = (),
     force_clone: bool = False,
     mode: str = unity_runner.MODE_CLONE,
     project: Path | str | None = None,
@@ -143,14 +148,16 @@ def run(
             out_blend = paths.blender_out_blend(outfit_name, profile)
             out_fbx = paths.blender_out_fbx(outfit_name, profile)
             stages_skipped.append("blender")
-            log(f"[blender] skipped - assuming {out_fbx} exists")
-            if not out_fbx.exists():
-                error = f"--skip-blender but exported FBX missing: {out_fbx}"
+            log(f"[blender] skipped - checking automatic export {out_fbx}")
+            error = reuse_problem(out_fbx, source=fbx_path, profile=profile)
+            if error:
                 timer.record(stage="failed", error=error)
+                emit_error("pipeline", error, outfit=outfit_name)
                 return _fail(outfit_name, error, overall_started, stages_run, stages_skipped, archive, fbx_path)
         else:
             log("[blender] starting (this typically takes 30-90s)")
-            br = run_blender.run(outfit_name, fbx_path, style=style, on_line=on_line, profile=profile)
+            br = run_blender.run(outfit_name, fbx_path, style=style, previews=previews,
+                                 allow_burial=allow_burial, on_line=on_line, profile=profile)
             if not br.ok:
                 error = br.error or "Blender stage failed"
                 timer.record(stage="failed", error=error, blend_out=str(br.out_blend))
@@ -163,10 +170,15 @@ def run(
 
         # --- Stage: unity --------------------------------------------------
         if skip_unity:
-            unity_project = (Path(project) if project
-                             else paths.unity_project_for(outfit_name, profile))
+            if project:
+                unity_project = Path(project)
+            else:
+                try:
+                    unity_project = paths.unity_project_for(outfit_name, profile)
+                except profiles.ProfileError:
+                    pass  # Blender-only profile, with no configured clone destination.
             stages_skipped.append("unity")
-            log(f"[unity] skipped - would use {unity_project}")
+            log("[unity] skipped" + (f" - would use {unity_project}" if unity_project else ""))
         else:
             log(f"[unity] preparing project ({mode})")
             try:
@@ -280,6 +292,10 @@ def _main() -> int:
     parser.add_argument("--skip-blender", action="store_true")
     parser.add_argument("--skip-unity", action="store_true")
     parser.add_argument("--style", default="auto")
+    parser.add_argument("--no-previews", dest="previews", action="store_false",
+                        help="Skip all Blender fit preview rendering.")
+    parser.add_argument("--allow-burial", metavar="NAME=REASON", action="append", default=[],
+                        help="record a reviewed burial exception for the automatic fit")
     parser.add_argument("--force", action="store_true",
                         help="Clone mode: overwrite an existing clone project.")
     args = parser.parse_args()
@@ -292,6 +308,8 @@ def _main() -> int:
             skip_blender=args.skip_blender,
             skip_unity=args.skip_unity,
             style=args.style,
+            previews=args.previews,
+            allow_burial=tuple(args.allow_burial),
             force_clone=args.force,
             mode=args.mode,
             project=args.project,
@@ -299,7 +317,7 @@ def _main() -> int:
             on_line=run_unity.safe_print,
         )
     except (FileNotFoundError, ValueError, profiles.ProfileError) as e:
-        print(f"ERROR: {e}")
+        emit_error("pipeline", e, outfit=args.name_override or "")
         return 1
 
     print()
