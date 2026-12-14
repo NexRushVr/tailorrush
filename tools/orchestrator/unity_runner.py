@@ -22,6 +22,7 @@ CLI::
 from __future__ import annotations
 
 import filecmp
+from itertools import chain
 import json
 from fit_provenance import _digest, export_origin
 import os
@@ -324,8 +325,52 @@ def _verify_packages_copy(src: Path, dst: Path) -> bool:
     return True
 
 
+def _clone_files(src: Path, excluded):
+    """Mirror the root-only /XD, /XF and /XJ filters without following links."""
+    skip_dirs = {d.casefold() for d in CLONE_EXCLUDE_DIRS}
+    skip_files = {f.casefold() for f in [*CLONE_EXCLUDE_FILES, CLONE_MARKER]}
+    pending = [src]
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for item in entries:
+                attrs = getattr(item.stat(follow_symlinks=False), "st_file_attributes", 0)
+                if item.is_symlink() or attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    if folder != src or item.name.casefold() not in skip_dirs:
+                        pending.append(Path(item.path))
+                elif item.name.casefold() not in skip_files and Path(item.path) not in excluded:
+                    yield Path(item.path).relative_to(src)
+
+
+def _check_clone_lengths(src, dst, excluded, extra, allow_long_paths):
+    # Windows counts UTF-16 code units. MAX_PATH also needs the terminating NUL.
+    length = 0
+    def planned_paths():
+        for item in extra:
+            yield item
+            path = Path(item)
+            if path.parts[0] == "Assets" and path.suffix.lower() != ".meta":
+                yield path.with_name(path.name + ".meta")
+
+    for relative in chain([CLONE_MARKER], _clone_files(src, set(excluded)), planned_paths()):
+        path = str(dst / relative)
+        size = len(path.encode("utf-16-le", errors="surrogatepass")) // 2
+        if size > length:
+            length, longest = size, path
+    if length >= 260:
+        message = (f"Longest clone destination is {length} characters ({longest}). "
+                   "Unity can fail to import paths of 260 or more. Pick a shorter --projects-root "
+                   "in profiles init or set AVATAR_PIPELINE_PROJECTS_ROOT. "
+                   "Use --allow-long-paths only to accept this risk.")
+        if not allow_long_paths:
+            raise ValueError(message)
+        print("[clone] WARNING - " + message)
+
+
 def copy_project(src: Path | str, dst: Path | str, *, force: bool = False,
-                 exclude_files: list[Path] | tuple = ()) -> dict:
+                 exclude_files: list[Path] | tuple = (), extra_files=(), allow_long_paths: bool = False) -> dict:
     """Robocopy a Unity project to ``dst`` without its volatile root folders.
 
     ``exclude_files`` are absolute paths inside ``src`` that must not be
@@ -342,9 +387,10 @@ def copy_project(src: Path | str, dst: Path | str, *, force: bool = False,
     if _is_within(dst, src) or _is_within(src, dst):
         raise ValueError(f"clone destination must not overlap the base project: {dst}")
 
+    if dst.exists() and not force:
+        raise FileExistsError(f"Unity project already exists: {dst}")
+    _check_clone_lengths(src, dst, exclude_files, extra_files, allow_long_paths)
     if dst.exists():
-        if not force:
-            raise FileExistsError(f"Unity project already exists: {dst}")
         marker = dst / CLONE_MARKER
         origin = None
         if marker.is_file() and not _is_reparse_point(marker):
@@ -381,7 +427,7 @@ def copy_project(src: Path | str, dst: Path | str, *, force: bool = False,
     return {"project": dst, "packages_backfilled": packages_backfilled}
 
 
-def clone_project(outfit_name: str, *, force: bool = False,
+def clone_project(outfit_name: str, *, force: bool = False, extra_files=(), allow_long_paths: bool = False,
                   profile: "profiles.Profile | None" = None) -> dict:
     """Clone the profile's base project to ``<projects root>/<avatar name>``.
 
@@ -402,7 +448,8 @@ def clone_project(outfit_name: str, *, force: bool = False,
         meta = dup.with_name(dup.name + ".meta")
         if meta.exists():
             excluded.append(meta)
-    info = copy_project(src, dst, force=force, exclude_files=excluded)
+    info = copy_project(src, dst, force=force, exclude_files=excluded, extra_files=extra_files,
+                        allow_long_paths=allow_long_paths)
     for dup in duplicates:
         print(f"[clone] left out a duplicate copy of a pipeline editor script: {dup}")
     info["excluded_duplicates"] = [str(p) for p in duplicates]
@@ -660,6 +707,11 @@ def write_args_file(
     profile: "profiles.Profile | None" = None,
     avatar_root_name: str = "",
     companion_unitypackages: list[Path] | None = None,
+    companion_materials=(),
+    companion_material_owners=(),
+    material_package_sha256=(),
+    texture_folders=None,
+    material_folder: str = "",
     preserve_blueprint_id: str | None = None,
     preferred_material_token: str | None = None,
     physbone_reference_scene: Path | str | None = None,
@@ -691,6 +743,9 @@ def write_args_file(
     project = Path(unity_project)
     if companion_unitypackages is None:
         companion_unitypackages = []
+
+    if texture_folders is None:
+        texture_folders = _texture_folders(outfit_name)
 
     if not preferred_material_token:
         preferred_material_token = _selected_material_token(outfit_name)
@@ -734,6 +789,11 @@ def write_args_file(
         "armature": profile.blender_armature,
         "unity_outfit_import_dir": profile.unity_outfit_import_dir,
         "companion_unitypackages": [_posix(p) for p in companion_unitypackages],
+        "companion_materials": [_posix(p) for p in companion_materials],
+        "companion_material_owners": list(companion_material_owners),
+        "material_package_sha256": list(material_package_sha256),
+        "material_folder": material_folder,
+        "texture_folders": sorted(texture_folders),
         "preserve_blueprint_id": preserve_blueprint_id or "",
         "preferred_material_token": preferred_material_token or "",
         "physbone_reference_scene": _posix(physbone_reference_scene) if physbone_reference_scene else "",
@@ -758,6 +818,15 @@ def write_args_file(
     temp_copy.write_text(body, encoding="utf-8")
 
     return durable_path
+
+
+def _texture_folders(name: str) -> set[str]:
+    groups = prep.read_metadata(name).get("loose_texture_sets")
+    extracted = paths.outfit_extracted_dir(name)
+    if groups is None and extracted.is_dir():  # Library entry prepared before map detection.
+        groups = prep.loose_texture_sets(extracted)
+    return {group["folder"] for group in (groups or []) if isinstance(group, dict)
+            and isinstance(group.get("folder"), str)}
 
 
 def _discover_companion_unitypackages(outfit_name: str) -> list[Path]:
@@ -873,12 +942,43 @@ def _stage_package(unitypackage, td, plan):
     return count
 
 
-def _check_companions(plan, project):
+def _check_companions(plan, project, reuse_existing_materials=False, previous=None):
+    if previous is None:
+        try:
+            args = json.loads(paths.args_file(project).read_text(encoding="utf-8-sig"))
+            paths_used = args["companion_materials"]
+            digests = args["material_package_sha256"]
+            previous = dict(zip(paths_used, digests, strict=True))
+        except (OSError, ValueError, KeyError, TypeError):
+            previous = {}
+    hashes, materials = {}, {}
     for path, (src, package) in plan.items():
-        target = _asset_target(project, path.as_posix())
-        if (target.exists() and (not target.is_file() or _digest(target) != _digest(src))
-                or any(p in plan or (project / p).is_file() for p in path.parents)):
+        key = path.as_posix()
+        target = _asset_target(project, key)
+        if any(p in plan or (project / p).is_file() for p in path.parents):
             _conflict(path, package, "another asset or existing project file")
+        if path.suffix.lower() == ".mat":
+            if package not in hashes:
+                hashes[package] = _digest(package)
+            materials[key] = hashes[package]
+        if not target.exists() or (target.is_file() and _digest(target) == _digest(src)):
+            continue
+        # Only material contents can change. Check the paired metadata before
+        # allowing a repair or hand edit. A known package mismatch always wins.
+        meta = path.with_name(path.name + ".meta")
+        if key in materials and target.is_file() and meta in plan and plan[meta][1] == package:
+            existing = _asset_target(project, meta.as_posix())
+            original = plan[meta][0]
+            if (existing.is_file() and _digest(existing) == _digest(original)
+                    and re.search(rb"(?m)^guid: *[0-9a-fA-F]{32}[ \t]*\r?$", original.read_bytes())):
+                if previous.get(key) == materials[key] or (key not in previous and reuse_existing_materials):
+                    print(f"[prepare] Keeping existing material {key} (same package and GUID).")
+                    continue
+                if key not in previous:
+                    raise ValueError(f"Companion conflict at {key}. Confirm the existing material came from "
+                                     f"{package} before using unity_runner --reuse-existing-materials.")
+        _conflict(path, package, "another asset or existing project file")
+    return materials
 
 
 def _copy_companions(plan, project):
@@ -942,6 +1042,9 @@ def prepare(
     graft_new_bones: bool = False,
     avatar_root_name: str = "",
     companion_sources=(),
+    reuse_existing_materials: bool = False,
+    allow_long_paths: bool = False,
+    material_folder: str = "",
     profile: "profiles.Profile | None" = None,
 ) -> dict:
     """All file-IO work needed before driving Unity. Returns a small dict the
@@ -963,21 +1066,33 @@ def prepare(
     if not fbx.is_file():
         print(f"[prepare] warning: outfit FBX does not exist (yet): {fbx}")
 
-    selected = {}
-    for name in companion_sources or [outfit_name]:
+    if material_folder:
+        material_folder = material_folder.replace("\\", "/").rstrip("/")
+        source = profile.require_unity() if mode == MODE_CLONE else dst
+        if not _asset_target(source, material_folder).is_dir():
+            raise ValueError("--material-folder must name an existing vendor folder under Assets/")
+
+    selected, owners = {}, {}
+    texture_folders = set()
+    for source in companion_sources or [outfit_name]:
+        name, _, renderers = source.partition("=") if companion_sources else (source, "", "")
         entry = paths.outfit_dir(name).resolve()
         if (not name or Path(name).name != name or entry.parent != paths.outfits_library().resolve()
                 or (companion_sources and not paths.outfit_metadata_path(name).is_file())):
             raise ValueError(f"unknown companion source {name!r}. Run prep for this purchase first.")
+        texture_folders.update(_texture_folders(name))
         packages = _discover_companion_unitypackages(name)
+        metadata = prep.read_metadata(name)
         if companion_sources:
-            recorded = prep.read_metadata(name).get("selected_unitypackages")
+            recorded = metadata.get("selected_unitypackages")
             if isinstance(recorded, list) and set(recorded) != {p.name for p in packages}:
                 raise ValueError(f"missing selected companion in {name!r}, check prep metadata")
+        stem = Path(metadata.get("primary_fbx") or "").stem
         for package in packages:
             if not _is_within(package.resolve(), entry):
                 raise ValueError("companion resolves outside its library entry")
             selected[package.resolve()] = package
+            owners[package] = renderers or (name + "|" + stem if stem else name)
 
     with tempfile.TemporaryDirectory() as scratch:
         plan, companions = {}, []
@@ -989,12 +1104,20 @@ def prepare(
                 companions.append(pkg)
         # A new clone inherits the template's assets. Detect conflicts even
         # before creating it, and check the actual destination before copying.
+        inherited = None
         if mode == MODE_CLONE:
-            _check_companions(plan, profile.require_unity())
+            inherited = _check_companions(plan, profile.require_unity(), reuse_existing_materials)
         excluded: list[str] = []
         packages_backfilled = False
         if mode == MODE_CLONE:
-            info = clone_project(outfit_name, force=force, profile=profile)
+            folder = profile.unity_outfit_import_dir or profiles.DEFAULT_OUTFIT_IMPORT_DIR
+            extra = [*plan, paths.ARGS_FILE_RELATIVE, LEGACY_TEMP_ARGS,
+                     paths.MANIFEST_DIR_RELATIVE / (outfit_name + ".json"),
+                     Path(folder) / (profile.avatar_name(outfit_name) + ".fbx")]
+            extra.extend(paths.EDITOR_INSTALL_RELATIVE / p.relative_to(paths.UNITY_EDITOR_SCRIPTS)
+                         for p in paths.UNITY_EDITOR_SCRIPTS.rglob("*.cs"))
+            info = clone_project(outfit_name, force=force, profile=profile,
+                                 extra_files=extra, allow_long_paths=allow_long_paths)
             dst = info["project"]
             excluded = info["excluded_duplicates"]
             packages_backfilled = info["packages_backfilled"]
@@ -1014,7 +1137,7 @@ def prepare(
                 print(f"[prepare] note: no --avatar-root given; the scene must hold exactly one avatar "
                       f"root, and Unity renames it to {profile.avatar_name(outfit_name)!r}")
 
-        _check_companions(plan, dst)
+        materials = _check_companions(plan, dst, reuse_existing_materials, inherited)
         _copy_companions(plan, dst)
 
     scripts = install_editor_scripts(dst)
@@ -1028,6 +1151,11 @@ def prepare(
         profile=profile,
         avatar_root_name=avatar_root_name,
         companion_unitypackages=companions,
+        texture_folders=texture_folders,
+        companion_materials=sorted(materials),
+        companion_material_owners=[owners[plan[Path(key)][1]] for key in sorted(materials)],
+        material_package_sha256=[materials[key] for key in sorted(materials)],
+        material_folder=material_folder,
         graft_new_bones=graft_new_bones,
         disable_other_outfit_toggles=(mode == MODE_CLONE),
     )
@@ -1062,6 +1190,7 @@ def prepare(
         "excluded_duplicates": excluded,
         "packages_backfilled": packages_backfilled,
         "extracted_companion_files": extracted_total,
+        "texture_folders": sorted(texture_folders),
         "manifest_path": str(manifest_path) if manifest_path else None,
     }
 
@@ -1095,10 +1224,16 @@ def _main(argv: list[str] | None = None) -> int:
                          "has several roots)")
     ap.add_argument("--force", action="store_true",
                     help="clone mode: delete and re-clone an existing project")
+    ap.add_argument("--allow-long-paths", action="store_true",
+                    help="accept Unity import risk for clone paths of 260 or more characters")
     ap.add_argument("--graft-new-bones", action="store_true",
                     help="graft the outfit's extra bones onto the avatar (checkpoint flow)")
-    ap.add_argument("--companion-source", action="append", default=[], metavar="NAME",
-                    help="read selected material packages from this prep entry (repeat per purchase)")
+    ap.add_argument("--reuse-existing-materials", action="store_true",
+                    help="confirm unrecorded edited materials came from the selected packages (matching GUID required)")
+    ap.add_argument("--material-folder", default="", metavar="Assets/FOLDER",
+                    help="also match materials in this hand-imported vendor folder and its subfolders")
+    ap.add_argument("--companion-source", action="append", default=[], metavar="NAME[=RENDERER]",
+                    help="read selected packages from this prep entry, optionally naming its renderer (repeat per purchase)")
     ap.add_argument("--refresh-base", action="store_true",
                     help="reinstall current editor scripts into the BASE project and exit")
     args = ap.parse_args(argv)
@@ -1110,6 +1245,8 @@ def _main(argv: list[str] | None = None) -> int:
             ap.error("outfit_name and outfit_fbx are required (or use --refresh-base)")
         info = prepare(args.outfit_name, Path(args.outfit_fbx), mode=args.mode,
                        project=args.project, force=args.force, companion_sources=args.companion_source,
+                       reuse_existing_materials=args.reuse_existing_materials,
+                       material_folder=args.material_folder, allow_long_paths=args.allow_long_paths,
                        graft_new_bones=args.graft_new_bones, avatar_root_name=args.avatar_root)
     except (FileNotFoundError, FileExistsError, ValueError, RuntimeError, profiles.ProfileError) as e:
         print(f"ERROR: {e}")

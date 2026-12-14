@@ -453,6 +453,24 @@ Invoke-FitTool $placed export_fbx --garments $piece --verify-existing $existingF
 
 ## Materials
 
+**Needs materials.** Wiring can finish with grey FBX placeholders. Use the slots
+and texture folders in the warning. Repeat these steps for each set of maps.
+
+1. Copy the matching textures into a new outfit folder under `Assets/`. Create a
+   material using free **Poiyomi Toon** and put `BaseColor` in Main Texture.
+2. Select the normal texture, set Texture Type to **Normal map** and click Apply.
+   Leave OpenGL as supplied. For DirectX enable **Flip Green Channel** once.
+   Assign it under [Color & Normals](https://www.poiyomi.com/color-and-normals).
+3. Turn off sRGB on data masks. In [Reflections & Specular](https://www.poiyomi.com/shading/reflections-and-specular),
+   pack Metallic into red and Roughness into green with **Inverted** checked
+   for green. Smoothness is `1 - roughness`. Keep the reflection and specular
+   masks white unless supplied. Use MixedAO for occlusion and Emission for glow if needed.
+4. For sharp holes, choose **Cutout**, put the opacity map in Alpha Map and
+   adjust Alpha Cutoff. Check that the intended holes show through.
+5. Drag the material into the named renderer slot. Save, reopen and check the
+   colour, surface highlights, seams and cutouts under the same lighting.
+
+
 **What you see.** A pink garment, wrong rip opacity, or a colour edit that has no effect.
 
 **Why.** A texture or shader can be missing, a cutout can be disabled, or a Poiyomi Toon material can be locked.

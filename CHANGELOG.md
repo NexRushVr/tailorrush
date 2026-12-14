@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2
+
+- Keep repaired or edited materials on reruns when the recorded package, metadata and GUID match. For hand imports, confirm the same package with `unity_runner --reuse-existing-materials`.
+- Fixed a regression in 0.4.1 that stopped menu wiring with an empty scene path. It uses the active saved scene again. Batch wiring requires a scene path.
+- Reject malformed Unity completion records and check the wiring command and outfit before reporting success.
+- Fixed a regression in 0.4.1 that could miss clothing buried inside overlapping solids with split seams.
+- Check exact slot names in all selected packages and `--material-folder` before fuzzy matching. Each pass prefers the purchase matching the renderer by explicit name, or by prep name or FBX stem when unspecified. Generic words like Body never match by prefix. Elsewhere in the project, only a unique, non-generic exact slot match can bind.
+- Say when an outfit still needs materials. `prep` reports loose texture sets, and the result names the slots to set up. The troubleshooting guide has a step-by-step recipe for free Poiyomi Toon.
+- Check clone paths before copying, including `.meta` files Unity generates for the FBX and editor scripts. Suggest a shorter `--projects-root` at 260 characters. Unity can still create longer paths during import.
+- Count failed imports and script errors after a Unity run and show them as warnings.
+
 ## 0.4.1
 
 - In 0.4.0, running `export_fbx.py` or `compare_fbx_meshes.py` without the documented `--factory-startup` flag could remove installed add-on libraries. Fixed in 0.4.1. Disable and re-enable the affected add-on or reinstall it to restore its libraries.
@@ -17,11 +28,7 @@
 - Audit garments from separate packages or without a vendor body, and probe humanoid rigs with different bone naming conventions.
 - Report lost shape keys, displacement, pose twist and crossing triangles. Flag layer clearance regressions and let headless fits skip previews.
 
-Known issues in 0.4.1, found in a full Unity run and planned for 0.4.2:
-
-- Unity wiring can assign a similarly named material from another outfit in the project. Check each garment's material slots before you upload.
-- Outfits that ship only loose textures come in as plain grey. Set up their materials by hand.
-- Use a short `--projects-root`, such as `D:\VRC`. In a very long folder path, Unity can fail to import some shader files while TailorRush still reports `ok = True`.
+See 0.4.2 for changes to material matching, loose texture warnings, clone path checks and import warnings.
 
 ## 0.4.0
 

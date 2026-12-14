@@ -43,7 +43,12 @@ namespace AvatarPipeline
         // is accepted (the orchestrator writes profile_name).
         public string profile;
         public string profile_name;
+        public string[] material_package_sha256;  // per companion material, for preparation reruns
         public string[] companion_unitypackages;  // vendor mats packages (extracted Python-side) to bind
+        public string[] companion_materials;
+        public string[] companion_material_owners;
+        public string material_folder;
+        public string[] texture_folders;
         // If non-empty, after clearing blueprintId we restore THIS value, so the
         // SDK uploads as an UPDATE to the existing avatar rather than creating
         // a new one. Useful for re-fitting an outfit and replacing v1 with v2.
@@ -124,7 +129,9 @@ namespace AvatarPipeline
                     graftNewBones: args.graft_new_bones,
                     armatureName: ConfiguredArmature(args) ?? "Armature",
                     bodyMeshName: ConfiguredBodyMesh(args) ?? "Body");
-                MaterialBinder.ImportCompanionsAndBind(outfitGo, args.companion_unitypackages, args.preferred_material_token);
+                var missing = MaterialBinder.ImportCompanionsAndBind(outfitGo, args.companion_unitypackages,
+                    args.preferred_material_token, args.companion_materials, args.material_folder,
+                    args.companion_material_owners);
 
                 OutfitWirer.AddVRCFuryToggle(avatar, args.outfit_name, outfitGo,
                     extraTargets: null,
@@ -199,6 +206,10 @@ namespace AvatarPipeline
                 done.Set("thumbnail", ThumbnailCapture.ToProjectRelative(thumbnail));
                 done.Set("blueprint_id", BlueprintReset.GetBlueprintId(avatar));
                 done.Set("perf_rank", perfRank);
+                done.SetRaw("missing_material_slots", "[" + string.Join(",", missing.Select(JsonWriter.Str)) + "]");
+                done.SetRaw("texture_folders", "[" + string.Join(",",
+                    (args.texture_folders ?? new string[0]).Select(JsonWriter.Str)) + "]");
+                AddBatchDiagnostics(done);
                 LogDone(done);
             }
             catch (Exception e)
@@ -427,6 +438,40 @@ namespace AvatarPipeline
         internal static void LogDone(JsonObj payload)
         {
             Debug.Log($"{DONE} {(payload ?? new JsonObj()).ToJson()}");
+        }
+
+        // Include failures preceding RunFromArgs in the raw batch sentinel.
+        // The runner recomputes the totals after shutdown, including the log tail.
+        static void AddBatchDiagnostics(JsonObj done)
+        {
+            if (!Application.isBatchMode) return;
+            var argv = Environment.GetCommandLineArgs();
+            int index = Array.FindIndex(argv, a => string.Equals(a, "-logFile", StringComparison.OrdinalIgnoreCase));
+            if (index < 0 || index + 1 >= argv.Length || argv[index + 1] == "-") return;
+            try
+            {
+                int imports = 0, compiles = 0;
+                var compiler = new System.Text.RegularExpressions.Regex(@"(?i)\berror CS\d+\b|^\s*Shader error in ");
+                using (var file = new FileStream(argv[index + 1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(file))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (line.Contains("Asset import failed")) imports++;
+                        else if (compiler.IsMatch(line)) compiles++;
+                    }
+                }
+                done.Set("import_failures", imports);
+                done.Set("compile_errors", compiles);
+                string summary = imports + (imports == 1 ? " import failure, " : " import failures, ")
+                    + compiles + (compiles == 1 ? " compile error" : " compile errors");
+                done.SetRaw("warnings", imports + compiles == 0 ? "[]" : "[" + JsonWriter.Str(summary) + "]");
+            }
+            catch (Exception ex)
+            {
+                done.SetRaw("warnings", "[" + JsonWriter.Str("Cannot read batch log: " + ex.Message) + "]");
+            }
         }
 
         internal static void LogError(Exception e)

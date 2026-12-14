@@ -54,6 +54,15 @@ namespace AvatarPipeline
         /// </summary>
         public static string AssetPathFor(OutfitArgs args)
         {
+            if (string.IsNullOrEmpty(args.scene_path))
+            {
+                if (Application.isBatchMode)
+                    throw new IOException("Batch wiring requires an explicit scene_path.");
+                var active = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+                if (!active.IsValid() || string.IsNullOrEmpty(active.path) || !File.Exists(active.path))
+                    throw new IOException("Save the active scene under Assets/ before wiring.");
+                args.scene_path = active.path;
+            }
             var dir = args.ImportDirOrDefault;
             if (!dir.StartsWith("Assets/", StringComparison.Ordinal) && dir != "Assets")
                 throw new Exception($"unity_outfit_import_dir must be a project folder under Assets/ (got '{dir}')");

@@ -7,6 +7,7 @@
 | Fit audit sheets | Ships as a tool | Generate pictures and measurements to spot gaps and skin poking through clothes. See the [fit tools](../tools/blender/fit/README.md). |
 | Motion study | Ships as a tool | The [motion study](../tools/blender/motion/README.md) samples standing and leg poses to check sag and clipping. The Unity study is compile-checked only. |
 | Material binding | Ships as a tool | [Unity wiring](../tools/unity/README.md) can assign the outfit's materials to the imported model. |
+| Create materials from loose textures | Planned | `prep` lists the maps. [Set up free Poiyomi Toon by hand](when-it-fails.md#materials) for the slots flagged by Unity wiring. |
 | Colour picker toggles | Ships as a tool | Wire [in-game colour choices](../skills/material-variants/SKILL.md) from configured materials. |
 | Heels toggle | Documented recipe | The Unity helper sets the foot shape. The agent wires the toggle to show the shoes and control the shape. No avatar lift by default, so heeled shoes can sit below the floor. See the [outfit skill](../skills/add-outfit/SKILL.md). |
 | Recording copy | Documented recipe | Make a [separate avatar root for recording](playbooks/upload-and-blueprints.md#recording-copies) with the texture compressor removed. Source textures and upload limits determine what fits. |

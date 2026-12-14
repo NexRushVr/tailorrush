@@ -28,7 +28,7 @@ import re
 import shutil
 import subprocess
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +73,36 @@ class PrepResult:
     fbx_path: Path                  # the FBX inside extracted/ (or copied in)
     candidate_names: list[str]
     companions: list[Path] | None = None   # other files copied into archive/ (unitypackages, texture zips)
+    loose_texture_sets: list[dict] = field(default_factory=list)
+
+
+_TEXTURE = re.compile(
+    r"(?:(?P<set>.+?)[_ .-]+)?(?:base[_ -]?colou?r|albedo|normal(?:[_ -]?(?:opengl|directx|gl|dx))?"
+    r"|metallic|roughness|mixed[_ -]?ao|ao|emission|opacity|alpha)\.(?:png|tga|jpe?g|tiff?|exr)$", re.I)
+
+
+def loose_texture_sets(root: Path, *, loose_fbx: Path | None = None) -> list[dict]:
+    """Inventory maps for manual assignment. Never search a whole downloads tree."""
+    if loose_fbx:
+        candidates = [p for p in root.iterdir()
+                      if p.stem.casefold().startswith(loose_fbx.stem.casefold() + "_") and p.is_file()]
+        for folder in root.iterdir():
+            if folder.name.lower() in ("textures", "maps") and folder.is_dir():
+                candidates.extend(folder.rglob("*"))
+    else:
+        candidates = root.rglob("*")
+    groups = {}
+    for p in sorted(candidates):
+        match = _TEXTURE.fullmatch(p.name)
+        if match and p.is_file():
+            stem = match["set"] or p.parent.name
+            # Some exporters repeat the texture-set name on just the opacity map.
+            first, _, rest = stem.partition("_")
+            if first.casefold() == rest.casefold():
+                stem = rest
+            key = (p.parent.absolute().as_posix(), stem)
+            groups.setdefault(key, []).append(p.name)
+    return [{"folder": folder, "name": stem, "files": files} for (folder, stem), files in groups.items()]
 
 
 # ---------- archive selection ----------
@@ -445,8 +475,12 @@ def extract_and_locate_fbx(
             shutil.copy2(source_file, target)
         archived_companions.append(target)
         print(f"[prep] selected companion: {target}")
+    texture_sets = loose_texture_sets(src.parent if is_fbx else extracted_dir, loose_fbx=src if is_fbx else None)
+    for group in texture_sets:
+        print(f"[prep] loose texture set {group['name']} in {group['folder']} - {', '.join(group['files'])}")
     write_metadata(
         outfit_name,
+        loose_texture_sets=texture_sets,
         src_filename=src.name,
         source_sha256=source_sha256,
         archived_to=_stringify(archived_to),
@@ -469,6 +503,7 @@ def extract_and_locate_fbx(
         fbx_path=fbx,
         candidate_names=candidates,
         companions=archived_companions,
+        loose_texture_sets=texture_sets,
     )
 
 

@@ -90,13 +90,7 @@ def _shells(objects):
         bounds = [(min(p[k] for p in verts), max(p[k] for p in verts)) for k in range(3)]
         return (BVHTree.FromPolygons(verts, tris, all_triangles=True), verts, tris), boundary, bounds
 
-    # Split by mesh indices before welding. Coincident points on distinct
-    # solids must not connect them. Only open parts can share a seam.
-    open_verts, open_tris = [], []
-    for obj in objects:
-        verts, _, tris = C.world_geometry(obj)
-        if not tris:
-            raise C.PipelineError("the evaluated collision surface has no triangles")
+    def components(verts, tris):
         root = _roots(len(verts), tris)
         groups = defaultdict(list)
         for tri in tris:
@@ -105,7 +99,17 @@ def _shells(objects):
             ids = {}
             local = [tuple(ids.setdefault(i, len(ids)) for i in tri) for tri in group]
             points = [verts[i] for i in ids]
-            if _body_boundary_edges(local):
+            yield points, local, _body_boundary_edges(local)
+
+    # Split by mesh indices before welding. Coincident points on distinct
+    # solids must not connect them. Only open parts can share a seam.
+    open_verts, open_tris = [], []
+    for obj in objects:
+        verts, _, tris = C.world_geometry(obj)
+        if not tris:
+            raise C.PipelineError("the evaluated collision surface has no triangles")
+        for points, local, boundary in components(verts, tris):
+            if boundary:
                 offset = len(open_verts)
                 open_verts.extend(points)
                 open_tris.extend(tuple(i + offset for i in tri) for tri in local)
@@ -114,8 +118,23 @@ def _shells(objects):
     if open_tris:
         welded = {}
         ids = [welded.setdefault(tuple(round(x, 6) for x in p), len(welded)) for p in open_verts]
-        boundary = _body_boundary_edges(tuple(ids[i] for i in t) for t in open_tris)
-        yield describe(open_verts, open_tris, boundary)
+        # Welding can close several unrelated solids. Only the parts still
+        # open share a ray tree, so nested solids cannot cancel each other.
+        points = [None] * len(welded)
+        for i, point in zip(ids, open_verts):
+            points[i] = point
+        triangles = [tuple(ids[i] for i in t) for t in open_tris]
+        remaining, faces, edges = [], [], 0
+        for part, local, boundary in components(points, triangles):
+            if not boundary:
+                yield describe(part, local, 0)
+                continue
+            offset = len(remaining)
+            remaining.extend(part)
+            faces.extend(tuple(i + offset for i in tri) for tri in local)
+            edges += boundary
+        if faces:
+            yield describe(remaining, faces, edges)
 
 
 def _measure(body, garments, *, collect_indices, extra=()):

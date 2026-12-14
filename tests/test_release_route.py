@@ -20,7 +20,6 @@ class ReleaseRoute(HermeticTestCase):
     def test_01_evidence_scope(self):
         block = intro.split("At the prompts, paste")[1].split("Stuck at any stage")[0]
         self.assertIn("automatic", block.lower())
-        self.assertIn("known issues", block.lower())
         self.assertIn("still need your own checks", block.lower())
         self.assertNotIn("end to end", block)
 

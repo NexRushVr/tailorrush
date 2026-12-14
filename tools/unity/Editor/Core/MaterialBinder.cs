@@ -7,176 +7,139 @@ using UnityEngine;
 
 namespace AvatarPipeline
 {
-    /// <summary>
-    /// Binds the outfit FBX's mesh material slots to matching Material assets
-    /// from the vendor's companion packages, so the avatar looks correct
-    /// without manual drag-drop.
-    ///
-    /// Strategy:
-    ///   1. Companion .unitypackage files are extracted into Assets/ Python-side
-    ///      before Unity opens (AssetDatabase.ImportPackage is async and
-    ///      silently no-ops in batch mode); here we just refresh.
-    ///   2. Scan the project for Material assets (skipping generated folders).
-    ///   3. For each renderer under the attached outfit, look up a Material
-    ///      whose name best-matches the slot's current material name OR the
-    ///      mesh's GameObject name.
-    ///   4. Rebind missing-shader materials used by the outfit to the installed
-    ///      Poiyomi shader, skipping (and reporting) Thry-locked materials.
-    ///
-    /// Vendor materials assume vendor body bones, but materials themselves
-    /// are bones-agnostic (just shaders + textures), so reusing them on the
-    /// re-fitted mesh is fine.
-    /// </summary>
+    /// <summary>Only this outfit's materials participate in variant and fuzzy matching.</summary>
     public static class MaterialBinder
     {
         public const string POIYOMI_TOON_SHADER = ".poiyomi/Poiyomi Toon";
 
-        // Optional global hint (set by ImportCompanionsAndBind from outfit_args).
-        // When multiple materials match a slot, prefer ones whose name contains
-        // this token. Empty/null = no preference (use existing scoring).
-        static string _preferredToken;
+        static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
-        public static void ImportCompanionsAndBind(GameObject outfit, IList<string> unitypackagePaths)
+        // Reject generic labels even with common exporter suffixes (Material.001, Skin 2).
+        static readonly HashSet<string> Generic = new HashSet<string>(Names)
         {
-            ImportCompanionsAndBind(outfit, unitypackagePaths, preferredToken: null);
+            "body", "skin", "face", "hair", "eye", "eyes", "base", "default", "standard",
+            "material", "materials", "mat", "new", "none", "unnamed", "lambert", "blinn",
+            "black", "white", "grey", "gray", "red", "blue", "green", "pink", "purple",
+            "yellow", "orange", "brown", "silver", "gold", "metal", "cloth", "fabric",
+            "leather", "transparent", "color", "colour", "dark", "light", "diffuse"
+        };
+
+        static bool SpecificSlot(string name)
+        {
+            var spaced = System.Text.RegularExpressions.Regex.Replace(name ?? "", @"(?<=[a-z])(?=[A-Z])", " ");
+            var words = System.Text.RegularExpressions.Regex.Split(spaced, @"[\W_\d]+");
+            return words.Any(w => w.Length > 1 && !Generic.Contains(w) && !Names.Equals(w, "Instance"));
         }
 
-        public static void ImportCompanionsAndBind(GameObject outfit, IList<string> unitypackagePaths, string preferredToken)
+        public static string[] ImportCompanionsAndBind(GameObject outfit, IList<string> unitypackagePaths,
+            string preferredToken = null, string[] companionMaterials = null, string materialFolder = null,
+            string[] companionOwners = null)
         {
-            _preferredToken = string.IsNullOrEmpty(preferredToken) ? null : preferredToken.ToLowerInvariant();
-            if (_preferredToken != null)
-                Debug.Log($"{OutfitPipeline.SENTINEL_PREFIX} MaterialBinder: preferred variant token = '{_preferredToken}'");
-            ImportAndBindImpl(outfit, unitypackagePaths);
-        }
-
-        static void ImportAndBindImpl(GameObject outfit, IList<string> unitypackagePaths)
-        {
-            // Companion .unitypackage files were extracted Python-side, because
-            // AssetDatabase.ImportPackage(..., false) is async + UI-dependent and
-            // silently no-ops in batch mode. Refresh so newly-deposited files are
-            // seen, then bind.
+            // The package plan lists exact .mat files. Its parent folders may also
+            // contain unrelated purchases, including materials with identical names.
             AssetDatabase.Refresh();
             AssetDatabase.SaveAssets();
-            if (unitypackagePaths != null && unitypackagePaths.Count > 0)
-                Debug.Log($"{OutfitPipeline.SENTINEL_PREFIX} MaterialBinder: {unitypackagePaths.Count} companion package(s) listed in args");
-
-            // Build a name → Material lookup of every Material in the project.
-            // Skip VRCFury and NDMF temp-build folders — those contain
-            // generated/cloned material copies that get nuked on every
-            // rebuild. Binding to them creates dangling references.
-            var skipPathPrefixes = new[]
+            var owners = new Dictionary<string, string>(Names);
+            for (int i = 0; companionMaterials != null && i < companionMaterials.Length; i++)
+                owners[companionMaterials[i]] = companionOwners != null && i < companionOwners.Length
+                    ? companionOwners[i] ?? "" : "";
+            var folder = (materialFolder ?? "").Replace('\\', '/').TrimEnd('/') + "/";
+            bool manual = folder.StartsWith("Assets/", StringComparison.Ordinal) && folder.Length > 7
+                          && !folder.Contains("../") && !folder.Contains("./") && !folder.Contains("//");
+            var purchases = new Dictionary<string, Dictionary<string, Material>>(Names);
+            var selected = new Dictionary<string, Material>(Names);
+            var project = new Dictionary<string, Material>(Names);
+            foreach (var path in AssetDatabase.FindAssets("t:Material").Select(AssetDatabase.GUIDToAssetPath)
+                                              .OrderBy(p => p, Names))
             {
-                "Packages/com.vrcfury.temp/",
-                "Packages/nadena.dev.ndmf/__Generated/",
-                "Library/",
-            };
-            var allMatGuids = AssetDatabase.FindAssets("t:Material");
-            var materialByName = new Dictionary<string, Material>(StringComparer.OrdinalIgnoreCase);
-            int skipped = 0;
-            foreach (var guid in allMatGuids.Take(5000))
-            {
-                var path = AssetDatabase.GUIDToAssetPath(guid);
-                bool skip = false;
-                foreach (var prefix in skipPathPrefixes)
-                {
-                    if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        skip = true; break;
-                    }
-                }
-                // Embedded FBX materials are the importer's default stand-ins —
-                // often named EXACTLY like the mesh's slot (e.g. an outfit FBX
-                // that ships a "VendorA Bodysuit" material). They are never the
-                // textured vendor material we want; worse, the exact-slot-name
-                // match below would grab the blank embedded default (== current)
-                // and block the real companion .mat from ever binding. Exclude
-                // them from the candidate pool.
-                if (!skip && path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
-                    skip = true;
-                if (skip) { skipped++; continue; }
+                if (!path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("Packages/com.vrcfury.temp/", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("Packages/nadena.dev.ndmf/__Generated/", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("Library/", StringComparison.OrdinalIgnoreCase)) continue;
                 var mat = AssetDatabase.LoadAssetAtPath<Material>(path);
                 if (mat == null) continue;
-                if (!materialByName.ContainsKey(mat.name))
-                    materialByName[mat.name] = mat;
+                var pool = manual && path.StartsWith(folder, StringComparison.OrdinalIgnoreCase) ? selected : project;
+                if (owners.TryGetValue(path, out var owner))
+                {
+                    if (!purchases.TryGetValue(owner, out pool))
+                        purchases[owner] = pool = new Dictionary<string, Material>(Names);
+                }
+                if (!pool.ContainsKey(mat.name)) pool[mat.name] = mat;
+                else if (pool == project) project[mat.name] = null; // Ambiguous outside the outfit.
             }
-            if (skipped > 0)
-                Debug.Log($"{OutfitPipeline.SENTINEL_PREFIX} MaterialBinder: skipped {skipped} materials in temp/generated/FBX-embedded paths");
 
-            int bound = 0, slots = 0;
-            // Walk both SMR and MR — weightless props (heels, badges) import as
-            // plain MeshRenderers.
+            var missing = new List<string>();
             var renderers = new List<Renderer>();
             renderers.AddRange(outfit.GetComponentsInChildren<SkinnedMeshRenderer>(includeInactive: true));
             renderers.AddRange(outfit.GetComponentsInChildren<MeshRenderer>(includeInactive: true));
             foreach (var r in renderers)
             {
-                int slotCount = r.sharedMaterials.Length;
-                slots += slotCount;
-                bool isPrefabInstance = PrefabUtility.IsPartOfPrefabInstance(r);
-
-                if (isPrefabInstance)
+                string garment = r.gameObject.name;
+                var scopes = purchases.OrderByDescending(p => p.Key.Split('|').Contains(garment, Names))
+                                      .Select(p => p.Value).Concat(new[] { selected }).ToArray();
+                // Prefab overrides must be serialized, or Unity restores the FBX default on save.
+                var so = PrefabUtility.IsPartOfPrefabInstance(r) ? new SerializedObject(r) : null;
+                var array = so == null ? null : so.FindProperty("m_Materials");
+                var mats = r.sharedMaterials;
+                bool changed = false;
+                for (int i = 0; i < mats.Length; i++)
                 {
-                    // CRITICAL: prefab-instance components require SerializedObject for
-                    // material assignment to actually persist as a recorded prefab override.
-                    // Setting smr.sharedMaterials = newArray directly only updates the
-                    // runtime component; on save, Unity reapplies the prefab default and
-                    // the override comes out as NULL in the YAML. Same gotcha as
-                    // PipelineManager.blueprintId.
-                    var so = new SerializedObject(r);
-                    var spArr = so.FindProperty("m_Materials");
-                    if (spArr == null || !spArr.isArray) continue;
-                    bool changed = false;
-                    for (int i = 0; i < spArr.arraySize && i < slotCount; i++)
+                    var element = array != null && array.isArray && i < array.arraySize
+                        ? array.GetArrayElementAtIndex(i) : null;
+                    var current = element == null ? mats[i] : element.objectReferenceValue as Material;
+                    string slot = current == null ? "" : current.name;
+                    string label = garment + " slot[" + i + "] " + (slot.Length == 0 ? "<unnamed>" : slot);
+                    string reason = "exact slot";
+                    Material match = null;
+                    // Finish the exact slot pass across all purchases and the manual folder first.
+                    foreach (bool exact in new[] { true, false })
                     {
-                        var spElem = spArr.GetArrayElementAtIndex(i);
-                        var current = spElem.objectReferenceValue as Material;
-                        var match = TryFindMaterial(materialByName, r.gameObject.name, current?.name);
-                        if (match != null && match != current)
+                        foreach (var scope in scopes)
                         {
-                            spElem.objectReferenceValue = match;
-                            bound++;
-                            changed = true;
+                            if (exact) scope.TryGetValue(slot, out match);
+                            else match = TryFindMaterial(scope, garment, slot, preferredToken, out reason);
+                            if (match == null) continue;
+                            reason = (scope == selected ? "material folder " : "companion ") + reason;
+                            break;
                         }
+                        if (match != null) break;
                     }
-                    if (changed)
+                    if (match == null)
                     {
-                        so.ApplyModifiedPropertiesWithoutUndo();
-                        PrefabUtility.RecordPrefabInstancePropertyModifications(r);
-                        EditorUtility.SetDirty(r);
+                        if (!SpecificSlot(slot)) reason = "generic or empty slot";
+                        else if (!project.TryGetValue(slot, out match)) reason = "no exact project slot match";
+                        else reason = match == null ? "ambiguous project slot" : "exact project slot";
                     }
+                    if (so != null && element == null)
+                    {
+                        match = null;
+                        reason = "prefab slot unavailable";
+                    }
+                    if (match == null) missing.Add(label);
+                    else if (match != current)
+                    {
+                        if (element != null) element.objectReferenceValue = match;
+                        else mats[i] = match;
+                        changed = true;
+                    }
+                    Debug.Log(OutfitPipeline.SENTINEL_PREFIX + " MaterialBinder: " + label
+                              + " -> " + (match == null ? "<none>" : AssetDatabase.GetAssetPath(match))
+                              + " reason=" + reason);
                 }
-                else
+                if (!changed) continue;
+                if (so != null)
                 {
-                    // Plain (non-prefab) renderer — direct array mutation works.
-                    var mats = r.sharedMaterials;
-                    bool changed = false;
-                    for (int i = 0; i < mats.Length; i++)
-                    {
-                        var current = mats[i];
-                        var match = TryFindMaterial(materialByName, r.gameObject.name, current?.name);
-                        if (match != null && match != current)
-                        {
-                            mats[i] = match;
-                            bound++;
-                            changed = true;
-                        }
-                    }
-                    if (changed)
-                    {
-                        r.sharedMaterials = mats;
-                        EditorUtility.SetDirty(r);
-                    }
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(r);
                 }
+                else r.sharedMaterials = mats;
+                EditorUtility.SetDirty(r);
             }
 
-            Debug.Log($"{OutfitPipeline.SENTINEL_PREFIX} MaterialBinder: bound {bound}/{slots} material slots " +
-                      $"(prefab-aware via SerializedObject; companion packages were extracted Python-side)");
-
-            // After material assignment, rebind the outfit's missing-shader
-            // materials to the installed Poiyomi shader. The VRChat SDK panel
-            // prompts for this manually; doing it here lets the avatar upload
-            // cleanly without intervention.
+            if (missing.Count > 0)
+                Debug.LogWarning(OutfitPipeline.SENTINEL_PREFIX + " Missing vendor materials: " + string.Join(", ", missing));
             UpgradePoiyomiShaders(renderers);
+            return missing.ToArray();
         }
 
         /// <summary>
@@ -354,10 +317,10 @@ namespace AvatarPipeline
         /// Tiebreaks: shortest material name wins.
         /// </summary>
         static Material TryFindMaterial(Dictionary<string, Material> matsByName,
-                                        string goName, string slotName)
+                                        string goName, string slotName, string preferredToken, out string reason)
         {
-            // Exact slot-name or GO-name match wins outright.
-            if (!string.IsNullOrEmpty(slotName) && matsByName.TryGetValue(slotName, out var m2)) return m2;
+            reason = "exact garment";
+            if (matsByName.Count == 0) return null;
             if (!string.IsNullOrEmpty(goName) && matsByName.TryGetValue(goName, out var m1)) return m1;
 
             // Slot-name is primary. If absent, fall back to GO name for tokens.
@@ -387,10 +350,10 @@ namespace AvatarPipeline
                 // "cardi" <-> "cardigan".
                 foreach (var st in slotTokens.Concat(goTokens))
                 {
-                    if (st.Length < 4) continue;
+                    if (Generic.Contains(st)) continue;
                     foreach (var mt in matTokens)
                     {
-                        if (mt.Length < 4) continue;
+                        if (Generic.Contains(mt)) continue;
                         if (st == mt) continue;
                         // Either is prefix of the other (min 4 char overlap)
                         if (mt.StartsWith(st) || st.StartsWith(mt))
@@ -405,8 +368,8 @@ namespace AvatarPipeline
 
                 if (score <= 0) continue;
 
-                bool hasPreferred = _preferredToken != null
-                    && matName.IndexOf(_preferredToken, StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasPreferred = !string.IsNullOrEmpty(preferredToken)
+                    && matName.IndexOf(preferredToken, StringComparison.OrdinalIgnoreCase) >= 0;
 
                 bool wins =
                     (hasPreferred && !bestHasPreferred) ||
@@ -420,6 +383,7 @@ namespace AvatarPipeline
                     bestHasPreferred = hasPreferred;
                 }
             }
+            reason = bestHasPreferred ? "fuzzy with preferred token" : "fuzzy";
             if (bestName != null) return matsByName[bestName];
 
             // Fallback: nothing token-matched. If caller set a preferred_token
@@ -427,14 +391,15 @@ namespace AvatarPipeline
             // Solves the case where an outfit has a sub-mesh ('Cardigan') whose
             // name token doesn't appear in any vendor material — better to
             // assign the user's chosen variant flavor than leave it null.
-            if (_preferredToken != null)
+            if (!string.IsNullOrEmpty(preferredToken))
             {
+                reason = "preferred token fallback";
                 string fallback = null;
                 int fallbackLen = int.MaxValue;
                 foreach (var kv in matsByName)
                 {
                     var matName = kv.Key;
-                    if (matName.IndexOf(_preferredToken, StringComparison.OrdinalIgnoreCase) >= 0
+                    if (matName.IndexOf(preferredToken, StringComparison.OrdinalIgnoreCase) >= 0
                         && matName.Length < fallbackLen)
                     {
                         fallbackLen = matName.Length;

@@ -212,6 +212,17 @@ def check_openings_and_local_panels():
     combined = clipping.measure(joined, [hood])[0]
     print("[joined]", clipping.verdict(combined), combined["inside_count"])
     assert clipping.verdict(combined) == "REJECT" and combined["inside_count"] == 3, combined
+    # Duplicate every face edge, as on an export with split normals.
+    split = [points[i] for face in faces for i in face]
+    split_faces = [tuple(range(i, i+4)) for i in range(0, len(split), 4)]
+    inner = mesh("Split inner", split, split_faces)
+    outer = mesh("Split outer", [tuple(2*v for v in p) for p in split], split_faces)
+    inset = mesh("Inset", [(.08, y, z) for y, z in
+                 ((-.01, -.01), (.01, -.01), (.01, .01), (-.01, .01))], [(0, 1, 2, 3)])
+    bpy.context.view_layer.update()
+    nested = clipping.measure(inner, [inset], extra=[outer])[0]
+    print("[split]", clipping.verdict(nested), nested["inside_count"], flush=True)
+    assert clipping.verdict(nested) == "REJECT" and nested["inside_count"] == 4, nested
     seam = clipping.measure(neck, [patch], extra=[cap])[0]
     assert seam["body_boundary_edges"] == 0 and seam["inside_count"] == 3, seam
     exterior = clipping.measure(lower, [outside])[0]

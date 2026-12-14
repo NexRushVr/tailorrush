@@ -54,6 +54,7 @@ class PipelineResult:
     stages_skipped: list[str] = field(default_factory=list)
     error: str | None = None
     next_step: str = ""
+    warnings: list[str] = field(default_factory=list)
 
 
 def _existing_prepped_fbx(outfit_name: str) -> Path:
@@ -83,6 +84,8 @@ def run(
     previews: bool = True,
     allow_burial: tuple[str, ...] = (),
     force_clone: bool = False,
+    allow_long_paths: bool = False,
+    material_folder: str = "",
     mode: str = unity_runner.MODE_CLONE,
     project: Path | str | None = None,
     avatar_root_name: str = "",
@@ -106,6 +109,7 @@ def run(
         unity_runner.target_project(name_override or "Outfit", mode=mode,
                                     project=project, profile=profile)
 
+    warnings = []
     overall_started = time.monotonic()
     stages_run: list[str] = []
     stages_skipped: list[str] = []
@@ -184,7 +188,8 @@ def run(
             try:
                 prep_info = unity_runner.prepare(
                     outfit_name, out_fbx, mode=mode, project=project, force=force_clone,
-                    avatar_root_name=avatar_root_name, profile=profile,
+                    allow_long_paths=allow_long_paths,
+                    avatar_root_name=avatar_root_name, profile=profile, material_folder=material_folder,
                 )
             except FileExistsError as exc:
                 error = f"Unity clone exists ({exc}). Pass --force to overwrite."
@@ -204,11 +209,13 @@ def run(
                                avatar_root_name=avatar_root_name, profile=profile)
             if not ur.ok:
                 error = ur.error or "Unity stage failed"
-                timer.record(stage="failed", error=error, unity_project=str(unity_project))
+                timer.record(stage="failed", error=error, unity_project=str(unity_project), warnings=ur.warnings)
                 return _fail(outfit_name, error, overall_started, stages_run, stages_skipped, archive, fbx_path,
-                             out_blend=out_blend, out_fbx=out_fbx, unity_project=unity_project)
+                             out_blend=out_blend, out_fbx=out_fbx, unity_project=unity_project,
+                             warnings=ur.warnings)
             stages_run.append("unity")
-            timer.record(stage="unity_wired", unity_project=str(unity_project))
+            warnings = ur.warnings
+            timer.record(stage="unity_wired", unity_project=str(unity_project), warnings=warnings)
             log(f"[unity] done in {ur.duration_s}s - {unity_project}")
 
     duration = round(time.monotonic() - overall_started, 2)
@@ -222,6 +229,8 @@ def run(
         if "unity" in stages_run else
         "Skipped Unity stage."
     )
+    if warnings:
+        next_step = "Review the Unity warnings before continuing. " + " ".join(warnings)
     log(f"--- pipeline ok in {duration}s - {next_step} ---")
 
     return PipelineResult(
@@ -236,6 +245,7 @@ def run(
         stages_run=stages_run,
         stages_skipped=stages_skipped,
         next_step=next_step,
+        warnings=warnings,
     )
 
 
@@ -251,6 +261,7 @@ def _fail(
     out_blend: Path | None = None,
     out_fbx: Path | None = None,
     unity_project: Path | None = None,
+    warnings: list[str] | None = None,
 ) -> PipelineResult:
     return PipelineResult(
         ok=False,
@@ -264,7 +275,8 @@ def _fail(
         stages_run=stages_run,
         stages_skipped=stages_skipped,
         error=error,
-        next_step="Pipeline failed - check the log above.",
+        next_step="Pipeline failed - check the log above. " + " ".join(warnings or []),
+        warnings=warnings or [],
     )
 
 
@@ -288,6 +300,8 @@ def _main() -> int:
     parser.add_argument("--avatar-root", default="",
                         help="avatar root GameObject to wire; required when the scene has several "
                              "roots (a single unnamed root is renamed to the avatar name)")
+    parser.add_argument("--material-folder", default="", metavar="Assets/FOLDER",
+                        help="also match materials in this hand-imported vendor folder and its subfolders")
     parser.add_argument("--skip-prep", action="store_true")
     parser.add_argument("--skip-blender", action="store_true")
     parser.add_argument("--skip-unity", action="store_true")
@@ -296,6 +310,8 @@ def _main() -> int:
                         help="Skip all Blender fit preview rendering.")
     parser.add_argument("--allow-burial", metavar="NAME=REASON", action="append", default=[],
                         help="record a reviewed burial exception for the automatic fit")
+    parser.add_argument("--allow-long-paths", action="store_true",
+                        help="accept Unity import risk for clone paths of 260 or more characters")
     parser.add_argument("--force", action="store_true",
                         help="Clone mode: overwrite an existing clone project.")
     args = parser.parse_args()
@@ -311,6 +327,8 @@ def _main() -> int:
             previews=args.previews,
             allow_burial=tuple(args.allow_burial),
             force_clone=args.force,
+            allow_long_paths=args.allow_long_paths,
+            material_folder=args.material_folder,
             mode=args.mode,
             project=args.project,
             avatar_root_name=args.avatar_root,
@@ -332,7 +350,7 @@ def _main() -> int:
     print(f"stages_skipped = {result.stages_skipped}")
     if result.error:
         run_unity.safe_print(f"error        = {result.error}")
-    print(f"next_step    = {result.next_step}")
+    run_unity.safe_print(f"next_step    = {result.next_step}")
     return 0 if result.ok else 1
 
 

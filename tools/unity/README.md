@@ -73,6 +73,36 @@ and tagged detail lines such as
 and library calls made inside a run (PhysBone replay, material binding) never print
 DONE, so the orchestrator can treat the first `DONE` or `ERROR:` as the result.
 
+**Clone paths.** Before copying, `unity_runner` and `pipeline` check copied files
+and planned destinations, including generated `.meta` files for the FBX and
+editor scripts. They stop at 260 Windows path characters. Unity can still
+create longer paths during import. Choose a shorter `--projects-root` in `profiles init`.
+After a verified automatic fit, set `AVATAR_PIPELINE_PROJECTS_ROOT` instead to keep the profile unchanged.
+`--allow-long-paths` explicitly accepts the risk of missing imports.
+
+**Batch warnings.** `ok` describes the wiring command. Check `import_failures`,
+`compile_errors` and `warnings` in the DONE record before relying on the project.
+The editor reports the log up to that point. The runner includes shutdown
+messages in its final totals. Check the named log for the affected files.
+
+**Material scope.** Exact slot names in all selected packages and the manual folder
+come before fuzzy matches. Each pass tries purchases whose prep name or FBX
+stem matches the renderer first. If those names differ, specify the exact renderer
+with `unity_runner --companion-source ExampleTop=Jacket` or use
+`--companion-source "ExampleTop=Jacket|Cuffs"` for several. Generic words like
+Body earn no prefix match. If you imported a vendor package yourself, pass `--material-folder "Assets/VendorA/ExampleOutfit"` to
+`unity_runner` or `pipeline`. Choose a folder dedicated to that purchase in the
+base before cloning or in the selected copy for in-place mode. This also opts
+its subfolders into fuzzy and colour matching. Elsewhere only a unique,
+non-generic exact slot name can bind. Inspect each slot decision and the
+`missing_material_slots` list in the DONE record.
+
+Rerunning preparation keeps edited materials when the previous args record the
+same package SHA-256 for that path and the original metadata and GUID match.
+For a hand import or older args without that record, verify the purchase first,
+then pass `--reuse-existing-materials` to `unity_runner`. A recorded package
+mismatch, different metadata or a conflicting non-material file still stops preparation.
+
 **Which avatar root.** A scene can hold several avatar roots (`MyAvatar`,
 `MyAvatar [Quest]`, a leftover VRCFury test copy). Tools pick one like this:
 
@@ -154,13 +184,18 @@ JSON (Unity's `JsonUtility` can't read nested objects); unknown keys are ignored
 | `outfit_fbx` | string | Run From Args (required) | Absolute path of the Blender-exported outfit FBX |
 | `avatar_name` | string | Run From Args | Variant name: imported as `<import dir>/<avatar_name>.fbx` (else `<outfit_name>.fbx`); the single avatar root is renamed to it when `avatar_root_name` is empty |
 | `avatar_root_name` | string | Run From Args, look sheet | Root to work on. Empty = the scene must hold exactly one root. A named root keeps its name (in-place projects share it between outfits) |
-| `scene_path` | string | Run From Args, batch tools | Project-relative scene (`Assets/ExampleBase/ExampleBase.unity`). Empty = the active scene. An already-open scene is not reopened |
+| `scene_path` | string | Run From Args, batch tools | Project-relative scene (`Assets/ExampleBase/ExampleBase.unity`). For menu wiring, leave empty to use the active saved scene under `Assets/`. Batch wiring requires an explicit path. The active scene stays open if it matches |
 | `body_mesh` | string | Run From Args, Repair Bone Bindings, tile discard, variant preview | Body renderer name (empty = active profile's `blender_body_mesh`, else `Body`); a nested copy in the outfit FBX is stripped |
 | `armature` | string | Run From Args, Repair Bone Bindings | Armature name (empty = active profile's `blender_armature`, else `Armature`) |
 | `unity_outfit_import_dir` | string | Run From Args | Import folder under `Assets/` (default `Assets/AvatarPipeline/Outfits`) |
 | `profile_name` (or `profile`) | string | PhysBone snapshot | Profile folder for snapshots (else `<home>/active_profile`, else `default`) |
 | `companion_unitypackages` | string[] | Run From Args | Vendor material packages; already extracted into `Assets/` before Unity starts |
 | `preserve_blueprint_id` | string | Run From Args | Restored after the ID is cleared, so the next upload updates that avatar |
+| `material_package_sha256` | string[] | Preparation | Source package hash for each companion material, in the same order |
+| `companion_materials` | string[] | Run From Args | Exact `.mat` asset paths staged by the selected packages |
+| `companion_material_owners` | string[] | Run From Args | Renderer names per material separated by vertical bars. Defaults to the prep name and source FBX stem |
+| `texture_folders` | string[] | Run From Args | Folders with loose texture sets reported by prep for manual material setup |
+| `material_folder` | string | Run From Args | Optional hand-imported vendor folder under `Assets/` |
 | `preferred_material_token` | string | Run From Args | Prefer materials whose name contains this colorway token |
 | `physbone_snapshot_json` | string | Run From Args | Absolute path of a PhysBone snapshot; used when the file exists |
 | `physbone_reference_scene` | string | Run From Args, Recover From Reference Scene | Absolute path of a scene with working PhysBones; used when no snapshot applies |

@@ -22,11 +22,12 @@ import argparse
 import json
 from fit_provenance import _digest, export_origin, reuse_problem
 import os
+import re
 import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -54,6 +55,46 @@ class UnityRunResult:
     duration_s: float
     saw_done_sentinel: bool
     error: str | None = None
+    import_failures: int = 0
+    compile_errors: int = 0
+    done: dict = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+_COMPILE_ERROR = re.compile(r"\berror CS\d+\b|^\s*Shader error in ", re.I)
+
+
+def _log_summary(log_file: Path, method, outfit):
+    """Read complete lines after shutdown. A path exception can repeat several
+    times per asset, so count the actual import failure marker only."""
+    done = None
+    error = None
+    imports = compiles = 0
+    with log_file.open(encoding="utf-8-sig", errors="replace") as stream:
+        for line in stream:
+            if DONE_PREFIX in line:
+                try:
+                    payload = json.loads(line.split(DONE_PREFIX, 1)[1])
+                except ValueError:
+                    payload = None
+                # RunFromArgsClean delegates to RunFromArgs for the final record.
+                wiring = method in (DEFAULT_METHOD, CLEAN_METHOD)
+                if (not isinstance(payload, dict) or not payload
+                        or (wiring and (payload.get("entry") != "RunFromArgs" or payload.get("outfit") != outfit))
+                        or any(not isinstance(payload[key], list)
+                               or not all(isinstance(item, str) for item in payload[key])
+                               for key in ("missing_material_slots", "texture_folders") if key in payload)):
+                    error = error or "Invalid or mismatched Unity DONE record"
+                    done = None
+                elif not error:
+                    done = payload
+            elif ERROR_PREFIX in line and not error:
+                error = line.split(ERROR_PREFIX, 1)[1].lstrip(": ").strip()
+            elif "Asset import failed" in line:
+                imports += 1
+            elif _COMPILE_ERROR.search(line):
+                compiles += 1
+    return done, error, imports, compiles
 
 
 def resolve_unity_exe_checked(profile: "profiles.Profile", project: Path) -> Path:
@@ -159,6 +200,7 @@ def run(
             avatar_root_name=avatar_root_name,
             disable_other_outfit_toggles=is_clone,
         )
+        data = json.loads(args_file.read_text(encoding="utf-8-sig"))
     else:
         data = json.loads(args_file.read_text(encoding="utf-8-sig"))
         if (data.get("outfit_name") != outfit_name or data.get("profile") != profile.name
@@ -196,18 +238,26 @@ def run(
         on_line(f"(streaming Unity log from {log_file})")
 
     started = time.monotonic()
-    saw_done = False
-    error: str | None = None
+    # Hold back the sentinel until the final import and compile counts are known.
+    previous = log_file.stat() if log_file.exists() else None
 
-    def _scan(chunk: str) -> None:
-        nonlocal saw_done, error
-        for line in chunk.splitlines():
-            if on_line:
+    def unchanged():
+        if previous is None:
+            return False
+        current = log_file.stat()
+        return (previous.st_mtime_ns, previous.st_size) == (current.st_mtime_ns, current.st_size)
+
+    partial = ""
+
+    def stream_lines(chunk, final=False):
+        nonlocal partial
+        if not on_line:
+            return
+        lines = (partial + chunk).split("\n")
+        partial = "" if final else lines.pop()
+        for line in lines:
+            if line and DONE_PREFIX not in line:
                 on_line(line)
-            if DONE_PREFIX in line:
-                saw_done = True
-            if ERROR_PREFIX in line and not error:
-                error = line.split(ERROR_PREFIX, 1)[1].lstrip(": ").strip()
 
     # Unity in -batchmode writes only to -logFile; stdout is empty. Run the
     # subprocess in the background and tail the log file ourselves.
@@ -221,6 +271,9 @@ def run(
     while proc.poll() is None:
         if log_file.exists():
             try:
+                if unchanged():
+                    time.sleep(0.5)
+                    continue
                 with log_file.open("r", encoding="utf-8", errors="replace") as f:
                     f.seek(log_pos)
                     chunk = f.read()
@@ -228,24 +281,31 @@ def run(
             except OSError:
                 chunk = ""
             if chunk:
-                _scan(chunk)
+                stream_lines(chunk)
         time.sleep(0.5)
 
     # Final flush after the process exits - there's usually a tail of log
     # lines written between our last poll and shutdown.
-    if log_file.exists():
+    if log_file.exists() and not unchanged():
         try:
             with log_file.open("r", encoding="utf-8", errors="replace") as f:
                 f.seek(log_pos)
                 tail = f.read()
         except OSError:
             tail = ""
-        if tail:
-            _scan(tail)
+        stream_lines(tail, final=True)
 
     exit_code = proc.returncode if proc.returncode is not None else -1
     duration = round(time.monotonic() - started, 2)
 
+    try:
+        if unchanged():
+            raise OSError("log unchanged since launch")
+        payload, error, imports, compiles = _log_summary(log_file, method, outfit_name)
+    except OSError as exc:
+        payload, error, imports, compiles = None, f"Cannot read this run's Unity log {log_file}: {exc}", 0, 0
+    saw_done = payload is not None
+    done = payload or {}
     ok = exit_code == 0 and saw_done and error is None
     if not ok and not error:
         if not saw_done:
@@ -253,7 +313,26 @@ def run(
         else:
             error = f"Unity exited non-zero ({exit_code})"
 
+    warnings = []
+    if imports or compiles:
+        warnings.append(f"{imports} import failure{'' if imports == 1 else 's'}, "
+                        f"{compiles} compile error{'' if compiles == 1 else 's'}. Check {log_file}")
+    slots = done.get("missing_material_slots")
+    if slots:
+        folders = done.get("texture_folders") or data.get("texture_folders") or []
+        note = "Needs materials for " + ", ".join(slots)
+        if folders:
+            note += ". Texture folders " + ", ".join(folders)
+        warnings.append(note + ". See docs/when-it-fails.md#materials")
+    if saw_done:
+        done.update(import_failures=imports, compile_errors=compiles, warnings=warnings)
+        if on_line:
+            on_line(DONE_PREFIX + " " + json.dumps(done))
     return UnityRunResult(
+        import_failures=imports,
+        compile_errors=compiles,
+        done=done,
+        warnings=warnings,
         ok=ok,
         outfit_name=outfit_name,
         unity_project=project,
@@ -315,6 +394,8 @@ def _main() -> int:
     print(f"log_file      = {result.log_file}")
     if result.error:
         safe_print(f"error         = {result.error}")
+    for warning in result.warnings:
+        safe_print("WARNING - " + warning)
     return 0 if result.ok else 1
 
 

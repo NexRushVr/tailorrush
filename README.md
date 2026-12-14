@@ -58,7 +58,7 @@ took the same purchases through prep, bone mapping, grafting and tightening.
 The combined fit passed the rest audit and FBX re-import check. The layer probe
 still flagged the waist and the deep bends showed contact and stretching.
 A 0.4.1 development build then attached that fit in a real Unity project copy with every bone
-bound and the toggles created. It also showed the [known issues](CHANGELOG.md).
+bound and the toggles created. It also showed the material and path problems [fixed in 0.4.2](CHANGELOG.md).
 Materials, the upload build and the in-game fit still need your own checks. Use the
 [agent instructions](AGENTS.md) or [copy-and-paste prompts](docs/prompts.md) with any tool.
 
