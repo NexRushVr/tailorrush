@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs tools/dev/precommit_check.py on the staged files (generic patterns plus your local
+# name-scan term list, <pipeline home>/name_scan_terms.txt; see tools/dev/name_scan.py).
+# Enable once per clone: powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/install-git-hooks.ps1
+if command -v python >/dev/null 2>&1; then
+    exec python tools/dev/precommit_check.py
+fi
+if command -v py >/dev/null 2>&1; then
+    exec py -3 tools/dev/precommit_check.py
+fi
+echo "pre-commit: Python not found, checks skipped (CI still runs the name scan)" >&2
+exit 0

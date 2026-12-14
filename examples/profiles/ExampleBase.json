@@ -1,0 +1,19 @@
+{
+  "name": "ExampleBase",
+  "blender_base_blend": "D:/Avatars/ExampleBase/ExampleBase.blend",
+  "blender_body_mesh": "Body",
+  "blender_armature": "Armature",
+  "blender_face_mesh": "Face",
+  "blender_output_dir": "",
+  "unity_base_project": "D:/VRChatProjects/ExampleBase",
+  "unity_main_scene": "Assets/ExampleBase/ExampleBase.unity",
+  "unity_outfit_import_dir": "Assets/AvatarPipeline/Outfits",
+  "unity_projects_root": "D:/VRChatProjects",
+  "outfit_naming_template": "ExampleBase{outfit}",
+  "physbone_reference_scene": "",
+  "fit_preferences": {
+    "default_style": "default"
+  },
+  "blender_exe": "",
+  "unity_exe": ""
+}

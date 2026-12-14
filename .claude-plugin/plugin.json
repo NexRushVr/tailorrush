@@ -1,0 +1,12 @@
+{
+  "name": "tailorrush",
+  "version": "0.4.0",
+  "description": "Fit VRChat outfits in Blender and wire them in Unity. TailorRush prepares a private test avatar you publish yourself in the SDK Builder.",
+  "author": {
+    "name": "NexRush"
+  },
+  "homepage": "https://github.com/NexRushVr/tailorrush",
+  "repository": "https://github.com/NexRushVr/tailorrush",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["vrchat", "avatar", "blender", "unity", "vrcfury", "poiyomi", "outfits"]
+}

@@ -1,0 +1,16 @@
+# The TailorRush orchestrator (tools/orchestrator) is stdlib-only:
+# Python 3.10+ is all it needs, so `pip install -r requirements.txt` is a no-op.
+# The test suite uses unittest from the standard library as well:
+#   python -m unittest discover -s tests -v
+#
+# Optional, only when 7-Zip is not installed (prep falls back to these for
+# .7z / .rar downloads):
+#   py7zr
+#   rarfile
+#
+# Optional for labelled PNG and JPG colourway sheets:
+#   Pillow
+#
+# Blender scripts run inside Blender's bundled Python, and the Blender add-ons
+# (Elastic Clothing Fit, Robust Weight Transfer) install their own
+# dependencies - nothing to add here for them.

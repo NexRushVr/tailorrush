@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "blender": {
+    "style_presets": {
+      "default": {
+        "fit_amount": 0.78,
+        "offset": 0.004,
+        "use_proximity_falloff": true,
+        "proximity_end": 0.045,
+        "proximity_curve": "SMOOTH",
+        "smooth_iterations": 22,
+        "use_proxy_hull": false,
+        "post_laplacian": true,
+        "laplacian_iterations": 2
+      },
+      "preserve_shape": {
+        "fit_amount": 0.75,
+        "offset": 0.005,
+        "use_proximity_falloff": true,
+        "proximity_end": 0.025,
+        "proximity_curve": "SMOOTH",
+        "smooth_iterations": 22,
+        "use_proxy_hull": false,
+        "post_laplacian": true,
+        "laplacian_iterations": 2
+      },
+      "tight": {
+        "fit_amount": 0.85,
+        "offset": 0.002,
+        "use_proximity_falloff": false,
+        "smooth_iterations": 18
+      },
+      "loose": {
+        "fit_amount": 0.55,
+        "offset": 0.012,
+        "use_proximity_falloff": true,
+        "proximity_end": 0.15,
+        "smooth_iterations": 25
+      }
+    },
+    "efit_settings": {
+      "use_proxy_hull": false,
+      "use_proximity_falloff": true,
+      "proximity_start": 0.0,
+      "proximity_end": 0.05,
+      "proximity_curve": "SMOOTH",
+      "offset": 0.008,
+      "fit_amount": 0.67,
+      "smooth_factor": 0.85,
+      "smooth_iterations": 20,
+      "disp_smooth_passes": 25,
+      "post_laplacian": true,
+      "laplacian_factor": 0.2,
+      "laplacian_iterations": 2,
+      "proxy_triangles": 600000,
+      "preserve_uvs": true,
+      "cleanup": true
+    },
+    "efit_passes": 3,
+    "clipping_threshold": 0.05,
+    "previews": {
+      "angle_preset": "standard",
+      "resolution": [
+        640,
+        800
+      ],
+      "closeups": true,
+      "closeup_views": [
+        "front",
+        "back"
+      ],
+      "closeup_max_meshes": 6,
+      "region_shots": true,
+      "regions": "auto",
+      "clipping_views": true,
+      "contact_sheet": true,
+      "contact_sheet_cols": 4,
+      "max_renders": 32
+    }
+  },
+  "unity": {
+    "texture_optimizer": {
+      "default": {
+        "fullBodySize": 2048,
+        "majorPieceSize": 1024,
+        "accessorySize": 512,
+        "tinyPropSize": 256,
+        "fullBodyRatio": 0.6,
+        "majorPieceRatio": 0.3,
+        "accessoryRatio": 0.1,
+        "helperTextureMax": 256
+      },
+      "aggressive": {
+        "fullBodySize": 1024,
+        "majorPieceSize": 512,
+        "accessorySize": 256,
+        "tinyPropSize": 128,
+        "fullBodyRatio": 0.6,
+        "majorPieceRatio": 0.3,
+        "accessoryRatio": 0.1,
+        "helperTextureMax": 128
+      },
+      "quest": {
+        "fullBodySize": 1024,
+        "majorPieceSize": 512,
+        "accessorySize": 128,
+        "tinyPropSize": 64,
+        "fullBodyRatio": 0.6,
+        "majorPieceRatio": 0.3,
+        "accessoryRatio": 0.1,
+        "helperTextureMax": 64
+      },
+      "floor": {
+        "fullBodySize": 512,
+        "majorPieceSize": 256,
+        "accessorySize": 128,
+        "tinyPropSize": 64,
+        "fullBodyRatio": 0.6,
+        "majorPieceRatio": 0.3,
+        "accessoryRatio": 0.1,
+        "helperTextureMax": 64
+      }
+    },
+    "budget_planner": {
+      "tiers_mb": [
+        75,
+        150
+      ],
+      "tier_labels": [
+        "Good (75 MB)",
+        "Poor (150 MB)"
+      ]
+    },
+    "favorite_packages": [],
+    "favorites_on_clone": false,
+    "poiyomi_shader": "",
+    "piece_name_strip_prefixes": [],
+    "strip_contact_prefixes": []
+  },
+  "library": {
+    "outfits_dir": ""
+  },
+  "tools": {
+    "vrc_get_exe": "",
+    "seven_zip_exe": ""
+  }
+}

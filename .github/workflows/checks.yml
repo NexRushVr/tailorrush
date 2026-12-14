@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # Windows: the tools target Windows PowerShell 5.1 and robocopy.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Python tests
+        run: python -m unittest discover -s tests -v
+      - name: Name scan
+        run: python tools/dev/name_scan.py
+      - name: Skill and doc references
+        run: python tools/dev/reference_check.py
+      - name: PowerShell syntax
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev/ps-syntax-check.ps1

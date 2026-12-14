@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets and local user data (never commit)
+secrets/
+*.key
+*.pem
+*.pfx
+*.p12
+*.sqlite3
+.env
+.env.*
+.claude/settings.local.json
+.mcp.json
+name_scan_terms.txt
+release_blocklist.txt
+uploads.jsonl
+
+# Purchased or generated assets (never commit)
+vendor/
+assets/
+*.blend
+*.blend1
+*.blend2
+*.fbx
+*.glb
+*.unitypackage
+*.zip
+*.7z
+*.rar
+*.npy
+*.npz
+*.exe
+*.dll
+
+# Unity / editor noise
+Library/
+Temp/
+Logs/
+obj/
+UserSettings/
+
+# Local renders and scratch output
+renders/
+scratch/
+*.log
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local file backups
+*.bak-????????
+
+# Retained local release notes
+/docs/dev/PUBLIC-RELEASE.md

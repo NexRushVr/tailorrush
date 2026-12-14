@@ -1,0 +1,21 @@
+{
+    "root": "MyAvatar",
+    "root_name_template": "{main_root} [Colorway {colorway}]",
+    "families": [
+        {
+            "material_name_contains": "ExampleOutfit",
+            "texture_folder": "Assets/VendorA/ExampleOutfit/Textures",
+            "base_color_property": "_MainTex",
+            "colorways": [
+                {
+                    "name": "Red",
+                    "texture_name_contains": "ExampleOutfit_Red_BaseColor"
+                },
+                {
+                    "name": "Blue",
+                    "texture_name_contains": "ExampleOutfit_Blue_BaseColor"
+                }
+            ]
+        }
+    ]
+}

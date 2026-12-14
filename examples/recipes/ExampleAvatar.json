@@ -1,0 +1,29 @@
+{
+  "name": "ExampleAvatar",
+  "displayName": "ExampleAvatar by VendorA",
+  "vendor": "VendorA",
+  "creatorUpdate": "Example update note",
+  "unityVersion": "2022.3.22f1",
+  "packages": {
+    "com.vrchat.base": "3.10.5",
+    "com.vrchat.avatars": "3.10.5",
+    "com.vrcfury.vrcfury": "latest",
+    "com.poiyomi.toon": "9.3.64",
+    "nadena.dev.ndmf": "latest",
+    "vrchat.blackstartx.gesture-manager": "latest"
+  },
+  "unityPackages": [
+    "ExampleAvatar Base.unitypackage",
+    "ExampleAvatar Optional Props.unitypackage"
+  ],
+  "packageMapping": {
+    "Avatar SDK": "com.vrchat.base + com.vrchat.avatars",
+    "Outfit toggles": "com.vrcfury.vrcfury",
+    "Free toon shader": "com.poiyomi.toon"
+  },
+  "notes": [
+    "Fictional recipe. Copy it to <home>\\recipes\\<YourAvatar>.json and enter your own paths and package requirements.",
+    "Example layout: Assets/VendorA/ExampleAvatar/Models/ExampleAvatar.fbx.",
+    "Record the vendor's actual terms for private use and any credit or sharing requirements."
+  ]
+}

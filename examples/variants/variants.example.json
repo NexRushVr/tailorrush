@@ -1,0 +1,59 @@
+{
+    "main_root": "MyAvatar",
+    "variants": [
+        {
+            "name": "MyAvatar [Colorway Red]",
+            "source": "",
+            "drop": [],
+            "set_active": [],
+            "material_swaps": [
+                {
+                    "renderer": "*",
+                    "slot": -1,
+                    "from": "Assets/VendorA/ExampleOutfit/Materials/ExampleOutfit.mat",
+                    "to": "Assets/AvatarPipeline/Generated/MyAvatar Colorway Red/ExampleOutfit_Red.mat"
+                }
+            ],
+            "blendshapes": [],
+            "remove_vrcfury_toggles": [],
+            "blueprint_id": "avtr_00000000-0000-0000-0000-000000000000",
+            "platform_pair_of": ""
+        },
+        {
+            "name": "MyAvatar [Quest]",
+            "source": "",
+            "drop": [
+                "ExampleOutfit_Cape",
+                "Armature/Hips/Spine/Chest/ExampleOutfit_Cape_Root",
+                "*Particles*"
+            ],
+            "set_active": [
+                {
+                    "path": "ExampleOutfit_Heels",
+                    "active": false
+                }
+            ],
+            "material_swaps": [
+                {
+                    "renderer": "Body",
+                    "slot": 0,
+                    "from": "",
+                    "to": "Assets/AvatarPipeline/Materials/ExampleBase_Body_Mobile.mat"
+                }
+            ],
+            "blendshapes": [
+                {
+                    "renderer": "Body",
+                    "shape": "Heels",
+                    "weight": 0
+                }
+            ],
+            "remove_vrcfury_toggles": [
+                "Outfit/Cape",
+                "Outfit/Heels"
+            ],
+            "blueprint_id": "",
+            "platform_pair_of": "MyAvatar"
+        }
+    ]
+}

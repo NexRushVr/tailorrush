@@ -1,0 +1,39 @@
+{
+  "description": "Extreme test poses for pose_clip_audit.py and pose_bake_clearance.py. Keys under each pose are humanoid roles (Unity HumanBodyBones names) or literal bone names. A value is either [x, y, z] pose-bone Euler degrees in the bone's LOCAL space, or {\"axis\": [x, y, z], \"deg\": d}: d degrees about a WORLD axis (Z up, avatar facing -Y, its left side at +X), converted into each bone's own frame so it bends every rig the same way.",
+  "tuning": "Local-space angles depend on each rig's bone rolls, so the same numbers can bend a limb the wrong way on another base. Run pose_clip_audit.py with --render-dir, look at the renders and the report's 'achieved' angles, then copy this file and flip the sign or move the angle to another axis until the squat folds the legs forward and the elbows fold the forearm toward the shoulder. elbowflex and elbowflex2 exist because the correct elbow axis differs between rigs; drop the one that bends backwards. The side_leg poses use world axes and need no tuning; they lift each leg sideways on its own, which exposes bands weighted to the opposite leg and inner-leg panels pulled by thigh weights.",
+  "bone_map": {},
+  "poses": {
+    "squat": {
+      "LeftUpperLeg": [-100, 0, 0],
+      "RightUpperLeg": [-100, 0, 0],
+      "LeftLowerLeg": [120, 0, 0],
+      "RightLowerLeg": [120, 0, 0]
+    },
+    "elbowflex": {
+      "LeftLowerArm": [0, 0, 140],
+      "RightLowerArm": [0, 0, -140]
+    },
+    "elbowflex2": {
+      "LeftLowerArm": [140, 0, 0],
+      "RightLowerArm": [140, 0, 0]
+    },
+    "side_leg_L_30": {
+      "LeftUpperLeg": {"axis": [0, 1, 0], "deg": -30}
+    },
+    "side_leg_L_60": {
+      "LeftUpperLeg": {"axis": [0, 1, 0], "deg": -60}
+    },
+    "side_leg_L_90": {
+      "LeftUpperLeg": {"axis": [0, 1, 0], "deg": -90}
+    },
+    "side_leg_R_30": {
+      "RightUpperLeg": {"axis": [0, 1, 0], "deg": 30}
+    },
+    "side_leg_R_60": {
+      "RightUpperLeg": {"axis": [0, 1, 0], "deg": 60}
+    },
+    "side_leg_R_90": {
+      "RightUpperLeg": {"axis": [0, 1, 0], "deg": 90}
+    }
+  }
+}

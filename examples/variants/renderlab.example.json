@@ -1,0 +1,53 @@
+{
+    "root": "MyAvatar",
+    "output_name": "body-shading",
+    "background": { "r": 0.12, "g": 0.12, "b": 0.14, "a": 1.0 },
+    "skip_baseline": false,
+    "shots": [
+        { "name": "face", "target": "Head", "distance": 0.55, "yaw": 0, "pitch": 5, "fov": 30, "width": 900, "height": 900 },
+        { "name": "full", "target": "", "distance": 0, "yaw": 25, "pitch": 5, "fov": 30, "width": 900, "height": 1200 }
+    ],
+    "lighting_rigs": [
+        {
+            "name": "daylight",
+            "ambient": { "r": 0.45, "g": 0.45, "b": 0.48, "a": 1.0 },
+            "lights": [
+                { "rotation": { "x": 35, "y": 160, "z": 0 }, "color": { "r": 1.0, "g": 0.97, "b": 0.92, "a": 1.0 }, "intensity": 1.1 }
+            ]
+        },
+        {
+            "name": "dark-club",
+            "ambient": { "r": 0.08, "g": 0.06, "b": 0.12, "a": 1.0 },
+            "lights": [
+                { "rotation": { "x": 10, "y": 120, "z": 0 }, "color": { "r": 0.9, "g": 0.3, "b": 1.0, "a": 1.0 }, "intensity": 0.8 },
+                { "rotation": { "x": 20, "y": 240, "z": 0 }, "color": { "r": 0.2, "g": 0.6, "b": 1.0, "a": 1.0 }, "intensity": 0.6 }
+            ]
+        }
+    ],
+    "variants": [
+        {
+            "name": "shadow",
+            "material": "Assets/ExampleBase/Materials/Body.mat",
+            "property": "_ShadowStrength",
+            "values": [0.5, 0.7, 0.9]
+        },
+        {
+            "name": "tint",
+            "material": "Assets/ExampleBase/Materials/Body.mat",
+            "property": "_Color",
+            "colors": [
+                { "r": 1.0, "g": 0.92, "b": 0.88, "a": 1.0 },
+                { "r": 0.85, "g": 0.72, "b": 0.64, "a": 1.0 }
+            ]
+        },
+        {
+            "name": "base-texture",
+            "material": "Assets/VendorA/ExampleOutfit/Materials/ExampleOutfit.mat",
+            "property": "_MainTex",
+            "textures": [
+                "Assets/VendorA/ExampleOutfit/Textures/ExampleOutfit_Red_BaseColor.png",
+                "D:/AvatarWork/trials/ExampleOutfit_Trial_BaseColor.png"
+            ]
+        }
+    ]
+}

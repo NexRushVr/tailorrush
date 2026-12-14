@@ -1,0 +1,19 @@
+{
+  "name": "VendorA",
+  "match_patterns": [
+    "vendora",
+    "vendor[ _-]a"
+  ],
+  "base_tokens": [
+    "BASE_A",
+    "BASE_A Mesh",
+    "BASE_B"
+  ],
+  "rigid_keywords": [
+    "necklace"
+  ],
+  "loose_keywords": [],
+  "tight_keywords": [],
+  "material_naming": "<Piece> <Variant>.mat",
+  "notes": "Placeholder example. Copy to <home>/vendors/VendorA.json (home = AVATAR_PIPELINE_HOME or ~/.avatar-pipeline) and replace the values. match_patterns: case-insensitive regexes searched in download filenames. base_tokens: filename tokens this vendor uses to mark which base avatar an FBX was rigged for (vendors often ship one FBX per base); prep strips them when deriving the outfit name. Tokens shared by many vendors can go in base_tokens of <home>/vendors/_defaults.json instead. rigid/loose/tight keywords add to the generic mesh-classification sets in _defaults.json."
+}
