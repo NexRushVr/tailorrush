@@ -68,7 +68,8 @@ class HermeticTestCase(unittest.TestCase):
         env_patch = unittest.mock.patch.dict(os.environ)
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        self.tmp = Path(tempfile.mkdtemp(prefix="avp_test_"))
+        # resolve() expands Windows 8.3 short names (e.g. RUNNER~1 on CI) so path comparisons match
+        self.tmp = Path(tempfile.mkdtemp(prefix="avp_test_")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
         for var in PIPELINE_ENV_VARS:
