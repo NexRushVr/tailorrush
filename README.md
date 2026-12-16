@@ -1,5 +1,7 @@
 # TailorRush
 
+> **AI-assisted:** built with help from AI coding tools.
+
 Fit the VRChat outfits you buy to your own avatar. An AI agent (Claude Code) does most of the
 Blender and Unity work. In careful mode the agent stops after every step for your OK; the default runs straight through and shows you the pictures.
 
